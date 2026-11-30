@@ -13,7 +13,10 @@ import type { WeatherPayload } from './types/weather';
 import { fetchWeather } from './services/api';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 
+const CACHE_SCHEMA_VERSION = 2;
+
 interface CachedWeatherEntry {
+  version?: number;
   timestamp: number;
   data: WeatherPayload;
 }
@@ -25,11 +28,31 @@ function getStorageKey(cityKey: string, gpsActive: boolean, customCoords: { lat:
   return `climarc_snap_${cityKey}`;
 }
 
+function isValidWeatherPayload(data: unknown): data is WeatherPayload {
+  if (!data || typeof data !== 'object') return false;
+  const payload = data as Partial<WeatherPayload>;
+  return Boolean(
+    payload.city?.name &&
+    payload.current &&
+    typeof payload.current.temperature_c === 'number' &&
+    Array.isArray(payload.hourly) &&
+    payload.hourly.length > 0 &&
+    Array.isArray(payload.daily) &&
+    Array.isArray(payload.alerts) &&
+    Array.isArray(payload.sentinels) &&
+    payload.hail_risk
+  );
+}
+
 function readCachedWeather(key: string): { data: WeatherPayload; ageMinutes: number } | null {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return null;
     const entry: CachedWeatherEntry = JSON.parse(raw);
+    if (entry.version !== CACHE_SCHEMA_VERSION || !isValidWeatherPayload(entry.data)) {
+      localStorage.removeItem(key);
+      return null;
+    }
     const ageMs = Date.now() - entry.timestamp;
     const maxAgeMs = 6 * 60 * 60 * 1000; // 6 hours
     if (ageMs > maxAgeMs) return null;
@@ -43,6 +66,7 @@ function readCachedWeather(key: string): { data: WeatherPayload; ageMinutes: num
 function writeCachedWeather(key: string, data: WeatherPayload): void {
   try {
     const entry: CachedWeatherEntry = {
+      version: CACHE_SCHEMA_VERSION,
       timestamp: Date.now(),
       data,
     };

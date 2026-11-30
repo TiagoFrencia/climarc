@@ -53,6 +53,9 @@ export default defineConfig({
         ]
       },
       workbox: {
+        cleanupOutdatedCaches: true,
+        clientsClaim: true,
+        skipWaiting: true,
         runtimeCaching: [
           {
             // NetworkFirst strategy for all /api calls: guarantees fresh live weather data
