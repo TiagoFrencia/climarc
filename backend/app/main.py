@@ -34,7 +34,11 @@ from .services.ensemble_engine import (
     generate_executive_summary,
     get_adaptive_weights_state,
 )
-from .services.sentinel_service import get_sentinels_summary, detect_approaching_front
+from .services.sentinel_service import (
+    get_sentinels_summary,
+    detect_approaching_front,
+    detect_upwind_rain_signal,
+)
 from .services.hail_service import evaluate_hail_risk
 from .services.route_service import get_route_weather
 from .services.telegram_service import format_test_message, send_telegram_alert
@@ -196,6 +200,12 @@ async def get_weather(
     # Sentinel stations summary and front detection
     sentinels = get_sentinels_summary(metar_map)
     sentinel_front = detect_approaching_front(metar_map)
+    upwind_rain_sentinel = detect_upwind_rain_signal(
+        metar_map,
+        target_lat=city_cfg.lat,
+        target_lon=city_cfg.lon,
+        primary_icao=city_cfg.icao,
+    )
 
     # Metar history for pressure trend
     metar_history = get_metar_history(city_cfg.icao, hours=6)
@@ -230,6 +240,7 @@ async def get_weather(
         metar_history_records=metar_history,
         center_brightness_temp_c=center_bt,
         satellite_scan=hail_risk.get("stage2_details") if hail_risk else None,
+        upwind_rain_sentinel=upwind_rain_sentinel,
     )
 
     # Attach calibrated hail probability (%) to hourly & daily forecast items
@@ -273,6 +284,7 @@ async def get_weather(
         "updated_at_utc": now_utc,
         "summary_one_liner": summary_one_liner,
         "current": ensemble["current"],
+        "rain_nowcast": ensemble.get("rain_nowcast"),
         "hourly": ensemble["hourly"],
         "daily": ensemble["daily"],
         "sentinels": sentinels,

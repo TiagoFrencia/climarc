@@ -12,6 +12,7 @@ from backend.app.database import (
 from backend.app.services.metar_service import extract_wx_codes
 from backend.app.services.ensemble_engine import (
     generate_ensemble_forecast,
+    generate_executive_summary,
     parse_metar_phenomenon,
     summarize_overnight_window,
 )
@@ -350,3 +351,205 @@ def test_nighttime_stale_metar_goes_glm_storm_and_hail_immediate_filter():
             assert res_hail["probability_pct"] < 65
 
     asyncio.run(_run_hail())
+
+
+def test_goes19_multiband_btd_cooling_and_approaching_storm():
+    """
+    Tests GOES-19 multi-band Split-Window BTD (13-15), 20-min cooling rate,
+    and GLM storm cluster approaching vector calculation.
+    """
+    import io
+    import numpy as np
+    from PIL import Image
+    import backend.app.services.hail_service as hs
+    from backend.app.services.hail_service import scan_goes19_band13
+
+    hs._SATELLITE_SCAN_CACHE.clear()
+    px, py = 143, 63  # Rio Cuarto pixel on z=6 tile (20, 38)
+
+    def _png_gray(arr):
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8), mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _png_rgba(arr):
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8), mode="RGBA").save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Case A: Optically thick approaching convective storm with -12 C cooling in 20m
+    b13_now = np.full((256, 256), 90, dtype=np.uint8)
+    b13_prev = np.full((256, 256), 90, dtype=np.uint8)
+    b15_now = np.full((256, 256), 90, dtype=np.uint8)
+    b08_now = np.full((256, 256), 115, dtype=np.uint8)
+
+    # Local anvil cooling from gray=145 (-37.7C) to gray=166 (-51.7C) => -14C cooling
+    b13_prev[py - 4:py + 5, px - 4:px + 5] = 145
+    b13_now[py - 4:py + 5, px - 4:px + 5] = 166
+    b15_now[py - 4:py + 5, px - 4:px + 5] = 167  # BTD 13-15 = +0.7 C (thick!)
+    b08_now[py - 4:py + 5, px - 4:px + 5] = 164  # BTD 08-13 = -1.3 C (deep moist)
+
+    # GLM lightning moving closer from SW: (-20 px W, +20 px S) -> (-12 px W, +12 px S)
+    glm_prev = np.zeros((256, 256, 4), dtype=np.uint8)
+    glm_now = np.zeros((256, 256, 4), dtype=np.uint8)
+    glm_prev[py + 18:py + 23, px - 22:px - 17, 3] = 200
+    glm_now[py + 10:py + 15, px - 14:px - 9, 3] = 220
+
+    class FakeResp:
+        def __init__(self, status_code=200, content=b"", json_data=None):
+            self.status_code = status_code
+            self.content = content
+            self._json = json_data
+
+        def json(self):
+            return self._json
+
+    async def fake_get(url, **_kwargs):
+        if "api/times?products=G19-ABI-FD-BAND13" in url:
+            return FakeResp(json_data={"G19-ABI-FD-BAND13": ["20261130.070020", "20261130.071020", "20261130.072020"]})
+        if "api/times?products=glmgroupdensity" in url:
+            return FakeResp(json_data={"glmgroupdensity": ["20261130.070020", "20261130.071020", "20261130.072020"]})
+        if "G19-ABI-FD-BAND13" in url and "072020" in url:
+            return FakeResp(content=_png_gray(b13_now))
+        if "G19-ABI-FD-BAND13" in url and "070020" in url:
+            return FakeResp(content=_png_gray(b13_prev))
+        if "G19-ABI-FD-BAND08" in url:
+            return FakeResp(content=_png_gray(b08_now))
+        if "G19-ABI-FD-BAND15" in url:
+            return FakeResp(content=_png_gray(b15_now))
+        if "glmgroupdensity" in url and "072020" in url:
+            return FakeResp(content=_png_rgba(glm_now))
+        if "glmgroupdensity" in url and "070020" in url:
+            return FakeResp(content=_png_rgba(glm_prev))
+        return FakeResp(status_code=404)
+
+    class FakeClient:
+        async def get(self, url, **kwargs):
+            return await fake_get(url, **kwargs)
+
+    res = asyncio.run(scan_goes19_band13(client=FakeClient()))
+    assert res["available"] is True
+    assert res["optically_thick_storm_cloud"] is True
+    assert res["thin_cirrus_only"] is False
+    assert res["rapid_convective_growth"] is True
+    assert res["cooling_rate_20m_c"] <= -10.0
+    assert res["approaching_storm_detected"] is True
+    assert res["approaching_bearing_cardinal"] == "SO"
+    assert 15 <= res["approaching_eta_min"] <= 60
+
+    # Case B: Thin non-precipitating high cirrus (large positive BTD 13-15 >= +4.0 C, no GLM)
+    hs._SATELLITE_SCAN_CACHE.clear()
+    b13_cirrus = np.full((256, 256), 152, dtype=np.uint8)  # -42.4 C
+    b15_cirrus = np.full((256, 256), 160, dtype=np.uint8)  # -47.7 C => BTD13-15 = +5.3 C
+    b08_dry = np.full((256, 256), 115, dtype=np.uint8)     # -17.9 C
+    glm_empty = np.zeros((256, 256, 4), dtype=np.uint8)
+
+    class CirrusClient:
+        async def get(self, url, **_kwargs):
+            if "api/times?products=G19-ABI-FD-BAND13" in url:
+                return FakeResp(json_data={"G19-ABI-FD-BAND13": ["20261130.072020"]})
+            if "api/times?products=glmgroupdensity" in url:
+                return FakeResp(json_data={"glmgroupdensity": ["20261130.072020"]})
+            if "G19-ABI-FD-BAND13" in url:
+                return FakeResp(content=_png_gray(b13_cirrus))
+            if "G19-ABI-FD-BAND08" in url:
+                return FakeResp(content=_png_gray(b08_dry))
+            if "G19-ABI-FD-BAND15" in url:
+                return FakeResp(content=_png_gray(b15_cirrus))
+            if "glmgroupdensity" in url:
+                return FakeResp(content=_png_rgba(glm_empty))
+            return FakeResp(status_code=404)
+
+    res_cirrus = asyncio.run(scan_goes19_band13(client=CirrusClient()))
+    assert res_cirrus["thin_cirrus_only"] is True
+    assert res_cirrus["btd_13_15_c"] >= 3.2
+
+
+def test_upwind_rain_sentinel_and_minutely_15_nowcast():
+    """
+    Upwind rain at SAOR blowing NE (wdir=225) must alert Rio Cuarto,
+    while downwind rain at SAOL blowing away must be ignored.
+    15-min NWP spike and cirrus suppression must tune rain_nowcast accurately.
+    """
+    from backend.app.services.sentinel_service import detect_upwind_rain_signal
+
+    # SAOR (SW of SAOC) reporting TSRA with SW wind blowing directly toward SAOC
+    metar_upwind = {
+        "SAOC": {"icao": "SAOC", "age_minutes": 15.0, "wx_codes": [], "raw_metar": "METAR SAOC 300700Z 02010KT CAVOK 22/17 Q1010"},
+        "SAOR": {"icao": "SAOR", "age_minutes": 20.0, "wx_codes": ["TSRA"], "wind_direction_deg": 230.0, "wind_speed_kmh": 32.0, "raw_metar": "METAR SAOR 300700Z 23017KT 4000 TSRA 19/18 Q1012"},
+    }
+    sig = detect_upwind_rain_signal(metar_upwind)
+    assert sig["detected"] is True
+    assert sig["station_icao"] == "SAOR"
+    assert sig["is_thunderstorm"] is True
+
+    # SAOL (SE of SAOC) reporting RA with NW wind (315 deg) blowing AWAY from SAOC
+    metar_away = {
+        "SAOC": {"icao": "SAOC", "age_minutes": 15.0, "wx_codes": [], "raw_metar": "METAR SAOC 300700Z CAVOK"},
+        "SAOL": {"icao": "SAOL", "age_minutes": 20.0, "wx_codes": ["RA"], "wind_direction_deg": 320.0, "wind_speed_kmh": 25.0, "raw_metar": "METAR SAOL 300700Z 32014KT RA 18/17 Q1011"},
+    }
+    assert detect_upwind_rain_signal(metar_away)["detected"] is False
+
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    ts0 = now_utc.strftime("%Y-%m-%dT%H:00:00Z")
+    ts_m15_30 = (now_utc + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    om_hourly = [{
+        "timestamp_utc": ts0,
+        "models": {
+            "ecmwf_ifs025": {"temperature_c": 22.0, "relative_humidity_pct": 85.0, "precip_mm": 0.0, "precip_prob_pct": 20.0, "weather_code": 2, "wind_speed_kmh": 15.0},
+            "icon_seamless": {"temperature_c": 22.0, "relative_humidity_pct": 85.0, "precip_mm": 0.0, "precip_prob_pct": 20.0, "weather_code": 2, "wind_speed_kmh": 15.0},
+            "gfs_seamless": {"temperature_c": 22.0, "relative_humidity_pct": 85.0, "precip_mm": 0.0, "precip_prob_pct": 20.0, "weather_code": 2, "wind_speed_kmh": 15.0},
+        },
+        "cloud_cover_low_pct": 60.0,
+        "cloud_cover_mid_pct": 70.0,
+        "cloud_cover_high_pct": 80.0,
+    }]
+    om_m15 = [
+        {"timestamp_utc": ts0, "precip_mm": 0.0, "max_precip_mm": 0.0, "weather_code": 2},
+        {"timestamp_utc": ts_m15_30, "precip_mm": 0.8, "max_precip_mm": 1.2, "weather_code": 80},
+    ]
+
+    ens_app = generate_ensemble_forecast(
+        city_key="rio_cuarto",
+        open_meteo_data={"hourly": om_hourly, "minutely_15": om_m15, "daily": []},
+        wrf_data={"wrf_available": False, "cities": {}},
+        metar_data={"icao": "SAOC", "age_minutes": 420.0, "temp_c": 21.0, "dewp_c": 19.0, "sky_condition": "overcast", "wx_codes": [], "raw_metar": "METAR SAOC"},
+        reference_time=now_utc,
+        enable_ml=False,
+        satellite_scan={"available": True, "approaching_storm_detected": True, "approaching_distance_km": 28.0, "approaching_eta_min": 25, "approaching_bearing_cardinal": "SO", "glm_lightning_nearby": True},
+        upwind_rain_sentinel=sig,
+    )
+    rn = ens_app["current"]["rain_nowcast"]
+    assert rn["status"] == "inminente"
+    assert rn["eta_minutes"] == 25
+    assert ens_app["hourly"][0]["precip_prob_pct"] >= 75.0
+    assert ens_app["hourly"][0]["precip_mm"] >= 0.8
+    assert ens_app["current"]["weather_code"] == 95
+    exec_sum = generate_executive_summary(ens_app["current"], ens_app["hourly"], ens_app["daily"])
+    assert "25 min" in exec_sum
+
+    # Dry surface + thin cirrus suppression must cap prob <= 20%
+    om_cirrus = [{
+        "timestamp_utc": ts0,
+        "models": {
+            "ecmwf_ifs025": {"temperature_c": 26.0, "relative_humidity_pct": 35.0, "precip_mm": 0.1, "precip_prob_pct": 45.0, "weather_code": 61, "wind_speed_kmh": 12.0},
+            "icon_seamless": {"temperature_c": 26.0, "relative_humidity_pct": 35.0, "precip_mm": 0.1, "precip_prob_pct": 45.0, "weather_code": 61, "wind_speed_kmh": 12.0},
+            "gfs_seamless": {"temperature_c": 26.0, "relative_humidity_pct": 35.0, "precip_mm": 0.1, "precip_prob_pct": 45.0, "weather_code": 61, "wind_speed_kmh": 12.0},
+        },
+        "cloud_cover_low_pct": 5.0,
+        "cloud_cover_mid_pct": 10.0,
+        "cloud_cover_high_pct": 95.0,
+    }]
+    ens_cirrus = generate_ensemble_forecast(
+        city_key="rio_cuarto",
+        open_meteo_data={"hourly": om_cirrus, "minutely_15": [], "daily": []},
+        wrf_data={"wrf_available": False, "cities": {}},
+        metar_data={"icao": "SAOC", "age_minutes": 180.0, "wx_codes": [], "raw_metar": ""},
+        reference_time=now_utc,
+        enable_ml=False,
+        satellite_scan={"available": True, "thin_cirrus_only": True, "btd_13_15_c": 4.8},
+    )
+    assert ens_cirrus["current"]["rain_nowcast"]["cirrus_filtered"] is True
+    assert ens_cirrus["hourly"][0]["precip_prob_pct"] <= 20.0
+    assert ens_cirrus["current"]["weather_code"] <= 3

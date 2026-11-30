@@ -372,6 +372,19 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
                   <span className="text-sky-400 font-medium">
                     {current.metar_wx_raw ? `Reporte: ${current.metar_wx_raw}` : 'Lloviendo ahora'}
                   </span>
+                ) : current.rain_nowcast?.label &&
+                  (current.rain_nowcast.status === 'inminente' ||
+                    current.rain_nowcast.status === 'aproximandose' ||
+                    Boolean(current.rain_nowcast.onset_local_time)) ? (
+                  <span
+                    className={
+                      current.rain_nowcast.status === 'inminente'
+                        ? 'text-amber-300 font-semibold'
+                        : 'text-sky-300 font-medium'
+                    }
+                  >
+                    {`Prob: ${precipProb}% · ${current.rain_nowcast.label}`}
+                  </span>
                 ) : (
                   `Prob: ${precipProb}%`
                 )}

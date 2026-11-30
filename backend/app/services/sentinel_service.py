@@ -302,3 +302,82 @@ def detect_approaching_front(
             }
 
     return {"detected": False}
+
+
+def detect_upwind_rain_signal(
+    metar_map: Dict[str, Dict[str, Any]],
+    target_lat: float = RIO_CUARTO_LAT,
+    target_lon: float = RIO_CUARTO_LON,
+    primary_icao: str = "SAOC",
+) -> Dict[str, Any]:
+    """
+    Detects non-severe and convective rain at peripheral sentinel stations (SAOR, SAOL, SACO)
+    when wind or synoptic flow advects toward the target city.
+    """
+    rain_tokens = ("RA", "SHRA", "TSRA", "TS", "DZ", "GR", "GS")
+
+    for icao in ["SAOR", "SAOL", "SACO"]:
+        if icao == primary_icao:
+            continue
+        obs = metar_map.get(icao, {})
+        if not obs:
+            continue
+        age_min = obs.get("age_minutes")
+        if age_min is not None and age_min > 120.0:
+            continue
+
+        codes = [c.upper() for c in (obs.get("wx_codes") or [])]
+        raw_clean = strip_recent_metar_weather((obs.get("raw_metar") or "").upper())
+        active_rain_codes = [
+            c for c in codes
+            if not c.startswith("VC") and any(tok in c for tok in rain_tokens)
+        ]
+        raw_tokens = raw_clean.split()
+        has_rain_raw = any(
+            not tok.startswith("VC") and not tok.startswith("RE")
+            and any(tok.endswith(sfx) or sfx in tok for sfx in ("RA", "SHRA", "TSRA", "DZ"))
+            for tok in raw_tokens
+        )
+        if not active_rain_codes and not has_rain_raw:
+            continue
+
+        cfg = SENTINEL_CONFIGS[icao]
+        dist_km = haversine_distance_km(target_lat, target_lon, cfg["lat"], cfg["lon"])
+        if dist_km < 10.0 or dist_km > 240.0:
+            continue
+
+        bearing_to_sentinel = calculate_bearing_deg(target_lat, target_lon, cfg["lat"], cfg["lon"])
+        wdir = obs.get("wind_direction_deg")
+        wspd = obs.get("wind_speed_kmh") or 0.0
+        is_ts = any("TS" in c for c in active_rain_codes) or ("TS" in raw_clean)
+
+        # Upwind check: wind comes FROM roughly the direction where the sentinel sits (±75 deg),
+        # or SAOR/SAOL convective storm under typical SW->NE steering.
+        upwind_aligned = False
+        if wdir is not None and wspd >= 8.0:
+            diff = abs((float(wdir) - bearing_to_sentinel + 180.0) % 360.0 - 180.0)
+            upwind_aligned = diff <= 75.0
+        elif is_ts and icao in ("SAOR", "SAOL"):
+            upwind_aligned = True
+
+        if not upwind_aligned:
+            continue
+
+        steering_kmh = max(35.0, min(80.0, float(wspd) * 1.35 if wspd >= 15.0 else 48.0))
+        eta_min = max(45, min(210, int(round((dist_km / steering_kmh) * 60.0))))
+        return {
+            "detected": True,
+            "station_icao": icao,
+            "station_name": cfg.get("name", icao),
+            "distance_km": round(dist_km, 0),
+            "cardinal": cfg.get("cardinal", ""),
+            "eta_minutes": eta_min,
+            "wx_codes": active_rain_codes,
+            "is_thunderstorm": is_ts,
+            "summary": (
+                f"Estación {cfg.get('name', icao)} ({icao}, {round(dist_km, 0):.0f} km al {cfg.get('cardinal', '')}) "
+                f"reporta {'tormenta' if is_ts else 'lluvia'} activa ({', '.join(active_rain_codes) or 'RA'}) con viento hacia la zona (~{eta_min} min)."
+            ),
+        }
+
+    return {"detected": False}

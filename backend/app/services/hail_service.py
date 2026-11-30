@@ -43,6 +43,8 @@ CORDOBA_TZ = timezone(timedelta(hours=-3))
 # RealEarth Endpoints
 REALEARTH_TIMES_URL = "https://realearth.ssec.wisc.edu/api/times?products=G19-ABI-FD-BAND13"
 REALEARTH_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/G19-ABI-FD-BAND13/6/{tx}/{ty}.png?time={time}"
+REALEARTH_BAND08_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/G19-ABI-FD-BAND08/6/{tx}/{ty}.png?time={time}"
+REALEARTH_BAND15_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/G19-ABI-FD-BAND15/6/{tx}/{ty}.png?time={time}"
 REALEARTH_GLM_TIMES_URL = "https://realearth.ssec.wisc.edu/api/times?products=glmgroupdensity"
 REALEARTH_GLM_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/glmgroupdensity/6/{tx}/{ty}.png?time={time}"
 
@@ -50,6 +52,61 @@ REALEARTH_GLM_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/glmgroupden
 PIXEL_THRESHOLD_COLD_CLOUD = 149  # -40 °C
 PIXEL_THRESHOLD_SEVERE = 179      # -60 °C
 PIXEL_THRESHOLD_EXTREME = 195     # -70 °C
+
+_CARDINALS_8 = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
+
+
+def _parse_realearth_time(time_str: str) -> Optional[datetime]:
+    """Parses RealEarth timestamp string (e.g. '20261130.072021') to UTC datetime."""
+    try:
+        return datetime.strptime(time_str.strip(), "%Y%m%d.%H%M%S").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _bearing_cardinal_from_delta(dx_east_px: float, dy_south_px: float) -> str:
+    """Converts tile pixel delta (+x East, +y South) from city to storm into 8-point cardinal bearing."""
+    dy_north = -dy_south_px
+    deg = (math.degrees(math.atan2(dx_east_px, dy_north)) + 360.0) % 360.0
+    return _CARDINALS_8[int((deg + 22.5) // 45.0) % 8]
+
+
+def _extract_weighted_centroid(
+    mask_weights: np.ndarray,
+    px: int,
+    py: int,
+    radius_px: int = 44,
+    min_pixels: int = 4,
+) -> Optional[Tuple[float, float, float]]:
+    """
+    Computes weighted centroid (cx, cy, dist_px) of active pixels within radius_px around (px, py).
+    Returns None if fewer than min_pixels match.
+    """
+    h, w = mask_weights.shape[:2]
+    x0, x1 = max(0, px - radius_px), min(w, px + radius_px + 1)
+    y0, y1 = max(0, py - radius_px), min(h, py + radius_px + 1)
+    sub = mask_weights[y0:y1, x0:x1]
+    if sub.size == 0:
+        return None
+    ys, xs = np.nonzero(sub > 0)
+    if len(xs) < min_pixels:
+        return None
+    abs_xs = xs.astype(np.float64) + x0
+    abs_ys = ys.astype(np.float64) + y0
+    dists = np.sqrt((abs_xs - px) ** 2 + (abs_ys - py) ** 2)
+    in_circle = dists <= float(radius_px)
+    if int(np.sum(in_circle)) < min_pixels:
+        return None
+    abs_xs = abs_xs[in_circle]
+    abs_ys = abs_ys[in_circle]
+    weights = sub[ys[in_circle], xs[in_circle]].astype(np.float64)
+    w_sum = float(np.sum(weights))
+    if w_sum <= 0:
+        return None
+    cx = float(np.sum(abs_xs * weights) / w_sum)
+    cy = float(np.sum(abs_ys * weights) / w_sum)
+    dist_px = math.sqrt((cx - px) ** 2 + (cy - py) ** 2)
+    return cx, cy, dist_px
 
 # In-memory cache for satellite scan keyed by tile/pixel sector
 _SATELLITE_SCAN_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -317,6 +374,19 @@ async def scan_goes19_band13(
         "glm_sector_pixels": 0,
         "glm_lightning_overhead": False,
         "glm_lightning_nearby": False,
+        "band08_center_temp_c": None,
+        "band15_center_temp_c": None,
+        "btd_13_15_c": None,
+        "btd_08_13_c": None,
+        "optically_thick_storm_cloud": False,
+        "thin_cirrus_only": False,
+        "cooling_rate_20m_c": None,
+        "rapid_convective_growth": False,
+        "approaching_storm_detected": False,
+        "approaching_distance_km": None,
+        "approaching_eta_min": None,
+        "approaching_bearing_cardinal": None,
+        "storm_speed_kmh": None,
         "timestamp_str": None,
     }
 
@@ -337,29 +407,49 @@ async def scan_goes19_band13(
             return result
 
         latest_time = t_list[-1]
+        prev_time = t_list[-3] if len(t_list) >= 3 else (t_list[-2] if len(t_list) >= 2 else None)
+
         tile_url = REALEARTH_TILE_TEMPLATE.format(tx=tx, ty=ty, time=latest_time)
+        b08_url = REALEARTH_BAND08_TILE_TEMPLATE.format(tx=tx, ty=ty, time=latest_time)
+        b15_url = REALEARTH_BAND15_TILE_TEMPLATE.format(tx=tx, ty=ty, time=latest_time)
+        prev_tile_url = REALEARTH_TILE_TEMPLATE.format(tx=tx, ty=ty, time=prev_time) if prev_time else None
 
         glm_tile_url = None
+        glm_prev_tile_url = None
+        glm_latest_time = None
+        glm_prev_time = None
         if not isinstance(r_glm_times, Exception) and r_glm_times.status_code == 200:
             try:
                 glm_list = r_glm_times.json().get("glmgroupdensity", [])
                 if glm_list:
-                    glm_tile_url = REALEARTH_GLM_TILE_TEMPLATE.format(tx=tx, ty=ty, time=glm_list[-1])
+                    glm_latest_time = glm_list[-1]
+                    glm_tile_url = REALEARTH_GLM_TILE_TEMPLATE.format(tx=tx, ty=ty, time=glm_latest_time)
+                    if len(glm_list) >= 3:
+                        glm_prev_time = glm_list[-3]
+                        glm_prev_tile_url = REALEARTH_GLM_TILE_TEMPLATE.format(tx=tx, ty=ty, time=glm_prev_time)
+                    elif len(glm_list) >= 2:
+                        glm_prev_time = glm_list[-2]
+                        glm_prev_tile_url = REALEARTH_GLM_TILE_TEMPLATE.format(tx=tx, ty=ty, time=glm_prev_time)
             except Exception:
                 glm_tile_url = None
 
-        # 2. Download Band 13 tile (and GLM tile if available)
-        if glm_tile_url:
-            r_tile, r_glm_tile = await asyncio.gather(
-                client.get(tile_url, headers={"User-Agent": settings.USER_AGENT}),
-                client.get(glm_tile_url, headers={"User-Agent": settings.USER_AGENT}),
-                return_exceptions=True,
-            )
-        else:
-            r_tile = await client.get(tile_url, headers={"User-Agent": settings.USER_AGENT})
-            r_glm_tile = None
+        # 2. Download Band 13, Band 08, Band 15, previous Band 13 (~20m ago), and GLM tiles concurrently
+        async def _safe_get(url: Optional[str]):
+            if not url:
+                return None
+            return await client.get(url, headers={"User-Agent": settings.USER_AGENT})
 
-        if isinstance(r_tile, Exception) or r_tile.status_code != 200 or len(r_tile.content) < 500:
+        r_tile, r_glm_tile, r_b08, r_b15, r_prev_tile, r_glm_prev = await asyncio.gather(
+            _safe_get(tile_url),
+            _safe_get(glm_tile_url),
+            _safe_get(b08_url),
+            _safe_get(b15_url),
+            _safe_get(prev_tile_url),
+            _safe_get(glm_prev_tile_url),
+            return_exceptions=True,
+        )
+
+        if r_tile is None or isinstance(r_tile, Exception) or r_tile.status_code != 200 or len(r_tile.content) < 80:
             return result
 
         # 3. Process Band 13 with Pillow and NumPy
@@ -403,22 +493,155 @@ async def scan_goes19_band13(
         mean_center_px = float(np.mean(center_block))
         center_brightness_temp_c = round((88.0 - mean_center_px) / 1.51, 1)
 
-        # 4. Process GLM Lightning tile (alpha channel > 0 indicates active flashes)
-        glm_local_pixels = 0
-        glm_sector_pixels = 0
-        if r_glm_tile is not None and not isinstance(r_glm_tile, Exception) and r_glm_tile.status_code == 200 and len(r_glm_tile.content) > 100:
+        # 3b. Multi-Spectral GOES-19 Analysis (Band 08 6.2um WV + Band 15 12.3um Dirty IR)
+        def _decode_gray_tile(resp) -> Optional[np.ndarray]:
+            if resp is None or isinstance(resp, Exception) or getattr(resp, "status_code", 0) != 200 or len(resp.content) < 80:
+                return None
+            im = Image.open(io.BytesIO(resp.content)).convert("L")
+            a = np.array(im)
+            return a if a.shape[0] >= 256 and a.shape[1] >= 256 else None
+
+        arr_b08 = _decode_gray_tile(r_b08)
+        arr_b15 = _decode_gray_tile(r_b15)
+        arr_prev = _decode_gray_tile(r_prev_tile)
+
+        b08_center_temp_c: Optional[float] = None
+        b15_center_temp_c: Optional[float] = None
+        btd_13_15_c: Optional[float] = None
+        btd_08_13_c: Optional[float] = None
+
+        # Evaluate BTD at the coldest local cloud pixel if cold cloud exists overhead/nearby, else center 3x3
+        cold_mask = local_box >= 120  # <= ~-21 C
+        if np.any(cold_mask):
+            rel_idx = int(np.argmax(local_box))
+            ry, rx = divmod(rel_idx, local_box.shape[1])
+            ref_y, ref_x = ly_min + ry, lx_min + rx
+            b13_ref_c = (88.0 - float(arr[ref_y, ref_x])) / 1.51
+        else:
+            ref_y, ref_x = None, None
+            b13_ref_c = center_brightness_temp_c
+
+        if arr_b08 is not None:
+            mean_b08_center = float(np.mean(arr_b08[cy_min:cy_max, cx_min:cx_max]))
+            b08_center_temp_c = round((88.0 - mean_b08_center) / 1.51, 1)
+            b08_ref_c = (88.0 - float(arr_b08[ref_y, ref_x])) / 1.51 if ref_y is not None else b08_center_temp_c
+            btd_08_13_c = round(b08_ref_c - b13_ref_c, 1)
+
+        if arr_b15 is not None:
+            mean_b15_center = float(np.mean(arr_b15[cy_min:cy_max, cx_min:cx_max]))
+            b15_center_temp_c = round((88.0 - mean_b15_center) / 1.51, 1)
+            b15_ref_c = (88.0 - float(arr_b15[ref_y, ref_x])) / 1.51 if ref_y is not None else b15_center_temp_c
+            # Split Window BTD = TB13 - TB15: small/near-zero (<= 2.2 C) = optically thick rain/storm cloud;
+            # large positive (>= 3.2 C) = thin semi-transparent non-precipitating high cirrus.
+            btd_13_15_c = round(b13_ref_c - b15_ref_c, 1)
+
+        # 4. Process GLM Lightning tiles (now and previous ~20m)
+        def _decode_glm_alpha(resp) -> Optional[np.ndarray]:
+            if resp is None or isinstance(resp, Exception) or getattr(resp, "status_code", 0) != 200 or len(resp.content) <= 100:
+                return None
             try:
-                glm_img = Image.open(io.BytesIO(r_glm_tile.content)).convert("RGBA")
-                glm_arr = np.array(glm_img)
-                if glm_arr.shape[0] >= 256 and glm_arr.shape[1] >= 256:
-                    alpha = glm_arr[:, :, 3]
-                    glm_local_pixels = int(np.sum(alpha[ly_min:ly_max, lx_min:lx_max] > 0))
-                    glm_sector_pixels = int(np.sum(alpha[y_min:y_max, x_min:x_max] > 0))
+                g_img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+                g_arr = np.array(g_img)
+                if g_arr.shape[0] >= 256 and g_arr.shape[1] >= 256:
+                    return g_arr[:, :, 3]
             except Exception:
-                pass
+                return None
+            return None
+
+        glm_alpha_now = _decode_glm_alpha(r_glm_tile)
+        glm_alpha_prev = _decode_glm_alpha(r_glm_prev)
+        glm_local_pixels = int(np.sum(glm_alpha_now[ly_min:ly_max, lx_min:lx_max] > 0)) if glm_alpha_now is not None else 0
+        glm_sector_pixels = int(np.sum(glm_alpha_now[y_min:y_max, x_min:x_max] > 0)) if glm_alpha_now is not None else 0
 
         glm_lightning_overhead = glm_local_pixels >= 3
         glm_lightning_nearby = glm_lightning_overhead or glm_sector_pixels >= 8
+
+        # Optical cloud-type classification using Band 08 + 13 + 15 + GLM
+        has_cold_cloud = (local_min_brightness_temp_c := local_min_temp_c) <= -25.0
+        thin_cirrus_only = bool(
+            not glm_lightning_nearby
+            and has_cold_cloud
+            and btd_13_15_c is not None
+            and btd_13_15_c >= 3.2
+        )
+        optically_thick_storm_cloud = bool(
+            glm_lightning_overhead
+            or (
+                not thin_cirrus_only
+                and has_cold_cloud
+                and (
+                    (btd_13_15_c is not None and btd_13_15_c <= 2.4)
+                    or (btd_08_13_c is not None and btd_08_13_c >= -4.5)
+                    or (btd_13_15_c is None and local_min_brightness_temp_c <= -45.0)
+                )
+            )
+        )
+
+        # 5. Temporal 20-min Cloud-Top Cooling Rate & Storm Advection Tracking (~90 km radius)
+        cooling_rate_20m_c: Optional[float] = None
+        rapid_convective_growth = False
+        km_per_px = 40075.0 * max(0.2, math.cos(math.radians(lat))) / (64.0 * 256.0)
+
+        t_now_dt = _parse_realearth_time(latest_time)
+        t_prev_dt = _parse_realearth_time(prev_time) if prev_time else None
+        ir_dt_min = ((t_now_dt - t_prev_dt).total_seconds() / 60.0) if (t_now_dt and t_prev_dt) else 20.0
+        if ir_dt_min <= 0 or ir_dt_min > 90.0:
+            ir_dt_min = 20.0
+
+        if arr_prev is not None:
+            prev_local_box = arr_prev[ly_min:ly_max, lx_min:lx_max]
+            if prev_local_box.size > 0:
+                prev_local_min_c = (88.0 - int(np.max(prev_local_box))) / 1.51
+                raw_cool = local_min_temp_c - prev_local_min_c
+                cooling_rate_20m_c = round(raw_cool * (20.0 / ir_dt_min), 1)
+                if cooling_rate_20m_c <= -6.0 and local_min_temp_c <= -20.0 and not thin_cirrus_only:
+                    rapid_convective_growth = True
+
+        # Approaching storm vector: prefer GLM lightning clusters, fall back to convective IR cores (< -45C)
+        approaching_storm_detected = False
+        approaching_distance_km: Optional[float] = None
+        approaching_eta_min: Optional[int] = None
+        approaching_bearing_cardinal: Optional[str] = None
+        storm_speed_kmh: Optional[float] = None
+
+        c_now = None
+        c_prev = None
+        track_dt_min = ir_dt_min
+
+        if glm_alpha_now is not None and glm_alpha_prev is not None and not glm_lightning_overhead:
+            c_now = _extract_weighted_centroid(glm_alpha_now, px, py, radius_px=44, min_pixels=4)
+            c_prev = _extract_weighted_centroid(glm_alpha_prev, px, py, radius_px=52, min_pixels=4)
+            gt_now = _parse_realearth_time(glm_latest_time) if glm_latest_time else None
+            gt_prev = _parse_realearth_time(glm_prev_time) if glm_prev_time else None
+            if gt_now and gt_prev:
+                g_dt = (gt_now - gt_prev).total_seconds() / 60.0
+                if 5.0 <= g_dt <= 90.0:
+                    track_dt_min = g_dt
+
+        if (c_now is None or c_prev is None) and arr_prev is not None and not thin_cirrus_only:
+            # Cold convective core mask (>= 156 ~ -45 C)
+            mask_now = np.where(arr >= 156, arr - 155, 0)
+            mask_prev = np.where(arr_prev >= 156, arr_prev - 155, 0)
+            c_now = _extract_weighted_centroid(mask_now, px, py, radius_px=44, min_pixels=5)
+            c_prev = _extract_weighted_centroid(mask_prev, px, py, radius_px=52, min_pixels=5)
+            track_dt_min = ir_dt_min
+
+        if c_now is not None and c_prev is not None:
+            cx_now, cy_now, dist_now_px = c_now
+            cx_prev, cy_prev, dist_prev_px = c_prev
+            dist_now_km = dist_now_px * km_per_px
+            dist_prev_km = dist_prev_px * km_per_px
+            disp_km = math.sqrt((cx_now - cx_prev) ** 2 + (cy_now - cy_prev) ** 2) * km_per_px
+            dt_hours = track_dt_min / 60.0
+            closing_kmh = (dist_prev_km - dist_now_km) / dt_hours
+            total_speed_kmh = disp_km / dt_hours
+            # Physically plausible storm cell motion approaching target (not already overhead)
+            if 2.5 <= dist_now_km <= 90.0 and 12.0 <= closing_kmh <= 125.0 and 12.0 <= total_speed_kmh <= 135.0:
+                approaching_storm_detected = True
+                approaching_distance_km = round(dist_now_km, 1)
+                approaching_eta_min = max(5, min(90, int(round((dist_now_km / closing_kmh) * 60.0))))
+                approaching_bearing_cardinal = _bearing_cardinal_from_delta(cx_now - px, cy_now - py)
+                storm_speed_kmh = round(total_speed_kmh, 1)
 
         # Detection criteria: at least 4 contiguous or total severe pixels in the sector (~16 km² cell)
         has_severe = severe_pixels >= 4
@@ -439,6 +662,19 @@ async def scan_goes19_band13(
             "glm_sector_pixels": glm_sector_pixels,
             "glm_lightning_overhead": glm_lightning_overhead,
             "glm_lightning_nearby": glm_lightning_nearby,
+            "band08_center_temp_c": b08_center_temp_c,
+            "band15_center_temp_c": b15_center_temp_c,
+            "btd_13_15_c": btd_13_15_c,
+            "btd_08_13_c": btd_08_13_c,
+            "optically_thick_storm_cloud": optically_thick_storm_cloud,
+            "thin_cirrus_only": thin_cirrus_only,
+            "cooling_rate_20m_c": cooling_rate_20m_c,
+            "rapid_convective_growth": rapid_convective_growth,
+            "approaching_storm_detected": approaching_storm_detected,
+            "approaching_distance_km": approaching_distance_km,
+            "approaching_eta_min": approaching_eta_min,
+            "approaching_bearing_cardinal": approaching_bearing_cardinal,
+            "storm_speed_kmh": storm_speed_kmh,
             "timestamp_str": latest_time,
         }
 
@@ -696,6 +932,7 @@ async def evaluate_hail_risk(
     goes_severe_core = sat_scan.get("severe_core_detected", False)
     goes_extreme_core = sat_scan.get("extreme_core_detected", False)
     glm_lightning_nearby = sat_scan.get("glm_lightning_nearby", False)
+    thin_cirrus_only = sat_scan.get("thin_cirrus_only", False)
 
     # Step 4: Mandatory Anti-False-Positive Filter & Real-Time Probability Fusion
     imminent_hail_active = False
@@ -714,7 +951,7 @@ async def evaluate_hail_risk(
             f"Alerta inmediata de granizo: reporte de superficie confirmado en la estación "
             f"{sentinel_hail_station} con precipitación de granizo/graupel (GR/GS)."
         )
-    elif goes_severe_core:
+    elif goes_severe_core and not thin_cirrus_only:
         if immediate_level in ("moderado", "alto", "extremo") or (
             goes_extreme_core and glm_lightning_nearby and peak_level in ("moderado", "alto", "extremo")
         ):
@@ -742,6 +979,7 @@ async def evaluate_hail_risk(
                 f"(potencial inmediato {round(immediate_score):.0f}%, CAPE {round(max_cape, 0)} J/kg). Cirros o yunque residual sin riesgo de granizo."
             )
     else:
+        cirrus_rejected = bool(goes_severe_core and thin_cirrus_only)
         if peak_level in ("alto", "extremo"):
             explanation = (
                 f"Probabilidad {peak_level} de granizo ({round(final_prob):.0f}%) para la ventana {peak_window_local}. "

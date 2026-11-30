@@ -306,6 +306,7 @@ def generate_ensemble_forecast(
     metar_history_records: Optional[List[Dict[str, Any]]] = None,
     center_brightness_temp_c: Optional[float] = None,
     satellite_scan: Optional[Dict[str, Any]] = None,
+    upwind_rain_sentinel: Optional[Dict[str, Any]] = None,
     custom_db_path: Optional[str] = None,
     database_url: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -325,6 +326,7 @@ def generate_ensemble_forecast(
     current_hour_prefix = now.strftime("%Y-%m-%dT%H:00:00Z")
 
     om_hourly = open_meteo_data.get("hourly", [])
+    om_minutely_15 = open_meteo_data.get("minutely_15", [])
     om_daily = open_meteo_data.get("daily", [])
 
     # Find starting index in Open-Meteo corresponding to current hour
@@ -743,6 +745,9 @@ def generate_ensemble_forecast(
             "wind_speed_500hPa_kmh": om_item.get("wind_speed_500hPa_kmh"),
             "wind_direction_500hPa_deg": om_item.get("wind_direction_500hPa_deg"),
             "freezing_level_height_m": om_item.get("freezing_level_height_m"),
+            "cloud_cover_low_pct": om_item.get("cloud_cover_low_pct"),
+            "cloud_cover_mid_pct": om_item.get("cloud_cover_mid_pct"),
+            "cloud_cover_high_pct": om_item.get("cloud_cover_high_pct"),
             "confidence": confidence,
             "temp_std_dev": round(std_t, 2),
             "nowcast_blended": nowcast_blended,
@@ -975,6 +980,19 @@ def generate_ensemble_forecast(
 
     # Build Current weather block
     current_block = {}
+    rain_nowcast: Dict[str, Any] = {
+        "status": "seco",
+        "label": None,
+        "eta_minutes": None,
+        "onset_local_time": None,
+        "next_60m_precip_mm": None,
+        "confidence_tag": "Ensamble",
+        "cirrus_filtered": False,
+        "cooling_rate_20m_c": None,
+        "btd_13_15_c": None,
+        "dew_point_spread_c": None,
+        "signals": [],
+    }
     if blended_hourly:
         h0 = blended_hourly[0]
 
@@ -1120,6 +1138,30 @@ def generate_ensemble_forecast(
             history_records=metar_history_records,
         )
 
+        # Fuse multi-band GOES-19, 20-min cooling, storm vector, minutely_15, T-Td spread, QNH drop & upwind sentinel
+        rain_nowcast = compute_rain_nowcast_assessment(
+            h0=h0,
+            dew_point_c=dew_point_c,
+            qnh_delta_3h_hpa=qnh_delta,
+            is_precipitating_now=is_precipitating_now,
+            is_fresh_metar=is_fresh_60,
+            minutely_15=om_minutely_15,
+            satellite_scan=satellite_scan,
+            upwind_rain_sentinel=upwind_rain_sentinel,
+            reference_time=now,
+        )
+
+        # Apply physical rain nowcast calibration to current hour h0
+        calibrated_prob = rain_nowcast.pop("_calibrated_prob_pct", None)
+        calibrated_precip = rain_nowcast.pop("_calibrated_precip_mm", None)
+        calibrated_wcode = rain_nowcast.pop("_calibrated_wcode", None)
+        if calibrated_prob is not None:
+            h0["precip_prob_pct"] = round(calibrated_prob, 0)
+        if calibrated_precip is not None:
+            h0["precip_mm"] = round(calibrated_precip, 2)
+        if calibrated_wcode is not None:
+            h0["weather_code"] = calibrated_wcode
+
         today_sunrise = blended_daily[0].get("sunrise_local") if blended_daily else None
         today_sunset = blended_daily[0].get("sunset_local") if blended_daily else None
 
@@ -1153,12 +1195,14 @@ def generate_ensemble_forecast(
             "sky_condition": sky_cond,
             "center_brightness_temp_c": center_brightness_temp_c,
             "is_precipitating_now": is_precipitating_now,
+            "rain_nowcast": rain_nowcast,
         }
 
     return {
         "current": current_block,
         "hourly": blended_hourly,
         "daily": blended_daily,
+        "rain_nowcast": rain_nowcast,
         "models_active": sorted(list(models_active_set)),
         "wrf_available": wrf_available,
         "overall_confidence": blended_hourly[0]["confidence"] if blended_hourly else "media",
@@ -1206,7 +1250,8 @@ def generate_executive_summary(
     hail_lvl = (hail_risk.get("level") or hail_risk.get("stage1_risk_level") or "sin_riesgo").lower() if hail_risk else "sin_riesgo"
     has_mod_plus_hail = hail_lvl in ("moderado", "alto", "extremo")
 
-    # 3. Active storm or rain now (strictly requires is_precip for rain, or active severe storm)
+    # 3. Active storm or rain now (strictly requires is_precip for rain, or approaching storm / active storm)
+    rn_ctx = current.get("rain_nowcast") or {}
     if is_precip and w_code >= 51:
         phenom = "Tormenta fuerte" if w_code in (96, 99) else "Tormenta" if w_code == 95 else "Lluvia"
         # Look for when it clears in the next 12h
@@ -1229,6 +1274,8 @@ def generate_executive_summary(
         else:
             summary = f"{phenom} activa en la zona con ambiente húmedo e inestable."
         return summary[:120]
+    elif not is_precip and rn_ctx.get("status") in ("inminente", "aproximandose") and rn_ctx.get("label"):
+        return str(rn_ctx["label"])[:120]
     elif w_code in (95, 96, 99):
         # Thunderstorm in the vicinity without runway precipitation
         phenom = "Tormenta fuerte" if w_code in (96, 99) else "Tormenta"
@@ -1400,6 +1447,204 @@ def summarize_overnight_window(eval_items: List[Dict[str, Any]]) -> Dict[str, fl
         "max_precip_mm": round(max_precip, 1),
         "max_prob_pct": round(max_prob, 0),
         "max_gust_kmh": round(max_gust, 0),
+    }
+
+
+def compute_rain_nowcast_assessment(
+    h0: Dict[str, Any],
+    dew_point_c: Optional[float],
+    qnh_delta_3h_hpa: Optional[float],
+    is_precipitating_now: bool,
+    is_fresh_metar: bool,
+    minutely_15: Optional[List[Dict[str, Any]]] = None,
+    satellite_scan: Optional[Dict[str, Any]] = None,
+    upwind_rain_sentinel: Optional[Dict[str, Any]] = None,
+    reference_time: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Fuses GOES-19 multi-band microphysics (B08/B13/B15 split window), 20-min cloud-top cooling,
+    GLM lightning & cell advection vector, 15-min high-res NWP slots, dew-point spread,
+    3h QNH drop, cloud layer distribution, and upwind METAR sentinels into a physical rain nowcast.
+    """
+    sat = satellite_scan or {}
+    now_utc = reference_time or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    temp_c = float(h0.get("temperature_c") or 0.0)
+    dew_spread_c = round(max(0.0, temp_c - float(dew_point_c)), 1) if dew_point_c is not None else None
+
+    prob = float(h0.get("precip_prob_pct") or 0.0)
+    precip_mm = float(h0.get("precip_mm") or 0.0)
+    wcode = int(h0.get("weather_code") or 0)
+
+    cc_low = h0.get("cloud_cover_low_pct")
+    cc_mid = h0.get("cloud_cover_mid_pct")
+    cc_high = h0.get("cloud_cover_high_pct")
+    low_mid_max = max(float(cc_low or 0.0), float(cc_mid or 0.0)) if (cc_low is not None or cc_mid is not None) else None
+
+    # 1. Inspect 15-min series within next 60-90 min
+    next_60m_mm: Optional[float] = None
+    m15_peak_mm = 0.0
+    onset_local_time: Optional[str] = None
+    if minutely_15:
+        window_items: List[Dict[str, Any]] = []
+        for item in minutely_15:
+            ts = item.get("timestamp_utc")
+            if not ts:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            delta_min = (dt - now_utc).total_seconds() / 60.0
+            if -14.0 <= delta_min <= 90.0:
+                window_items.append((delta_min, dt, item))
+        if window_items:
+            slots_60 = [w[2] for w in window_items if w[0] <= 60.0][:4]
+            if slots_60:
+                next_60m_mm = round(sum(float(s.get("precip_mm") or 0.0) for s in slots_60), 2)
+            m15_peak_mm = max(float(w[2].get("max_precip_mm") or w[2].get("precip_mm") or 0.0) for w in window_items)
+            for _dmin, dt_utc, s in window_items:
+                p15 = float(s.get("precip_mm") or 0.0)
+                pm15 = float(s.get("max_precip_mm") or 0.0)
+                if p15 >= 0.08 or pm15 >= 0.2:
+                    onset_local_time = dt_utc.astimezone(CORDOBA_TZ).strftime("%H:%M")
+                    break
+
+    # 2. Extract multi-band satellite & lightning telemetry
+    btd_13_15 = sat.get("btd_13_15_c")
+    cooling_20m = sat.get("cooling_rate_20m_c")
+    thin_cirrus_only = bool(sat.get("thin_cirrus_only"))
+    optically_thick = bool(sat.get("optically_thick_storm_cloud"))
+    rapid_growth = bool(sat.get("rapid_convective_growth"))
+    glm_overhead = bool(sat.get("glm_lightning_overhead"))
+    glm_nearby = bool(sat.get("glm_lightning_nearby"))
+    approaching = bool(sat.get("approaching_storm_detected"))
+    app_dist_km = sat.get("approaching_distance_km")
+    app_eta_min = sat.get("approaching_eta_min")
+    app_dir = sat.get("approaching_bearing_cardinal")
+
+    signals: List[str] = []
+    cirrus_filtered = False
+    cal_prob = prob
+    cal_precip = precip_mm
+    cal_wcode = wcode
+
+    # 3. Anti-false-positive Cirrus filter (Split Window BTD + dry boundary layer + absent low/mid clouds)
+    if (
+        not is_precipitating_now
+        and not glm_nearby
+        and m15_peak_mm < 0.15
+        and (
+            thin_cirrus_only
+            or (low_mid_max is not None and low_mid_max < 25.0 and (cc_high or 0.0) >= 60.0 and prob < 50.0)
+        )
+        and (dew_spread_c is None or dew_spread_c >= 7.0)
+    ):
+        cirrus_filtered = True
+        cal_prob = min(cal_prob, 20.0)
+        if not is_fresh_metar and cal_wcode >= 51:
+            cal_wcode = 3
+        signals.append("cirrus_alto_sin_lluvia")
+
+    # 4. Physical Boosts when real storm/rain evidence exists
+    confidence_tag = "Ensamble"
+    eta_minutes: Optional[int] = None
+    label: Optional[str] = None
+    status = "seco"
+
+    if is_precipitating_now:
+        status = "lloviendo"
+        confidence_tag = "METAR" if is_fresh_metar else "GOES+GLM"
+        label = "Lluvia/tormenta activa ahora"
+        signals.append("precipitacion_en_curso")
+    else:
+        if approaching and app_eta_min is not None:
+            eta_minutes = int(app_eta_min)
+            dist_txt = f"{round(float(app_dist_km), 0):.0f} km" if app_dist_km is not None else "cercana"
+            dir_txt = f" ({app_dir})" if app_dir else ""
+            label = f"Tormenta a ~{dist_txt}{dir_txt} · ~{eta_minutes} min"
+            status = "inminente" if eta_minutes <= 35 else "aproximandose"
+            confidence_tag = "GOES+GLM"
+            signals.append(f"celda_acercandose_{eta_minutes}m")
+            floor_prob = 75.0 if eta_minutes <= 45 else 60.0
+            cal_prob = max(cal_prob, floor_prob)
+            if not is_fresh_metar and cal_wcode < 80:
+                cal_wcode = 95 if glm_nearby else 80
+
+        if rapid_growth and not cirrus_filtered:
+            signals.append("enfriamiento_topes_rapido")
+            cal_prob = max(cal_prob + 15.0, 55.0)
+            cal_prob = min(cal_prob, 92.0)
+            if confidence_tag == "Ensamble":
+                confidence_tag = "GOES+GLM"
+            if label is None:
+                status = "aproximandose"
+                label = f"Núcleo en rápida intensificación ({cooling_20m:+.0f}°C/20m)" if cooling_20m is not None else "Núcleo en rápida intensificación"
+
+        if upwind_rain_sentinel and upwind_rain_sentinel.get("detected"):
+            s_icao = upwind_rain_sentinel.get("station_icao", "SAOR")
+            s_eta = upwind_rain_sentinel.get("eta_minutes")
+            s_ts = bool(upwind_rain_sentinel.get("is_thunderstorm"))
+            signals.append(f"centinela_{s_icao.lower()}")
+            cal_prob = max(cal_prob, 65.0 if s_ts else 55.0)
+            if label is None and s_eta is not None:
+                eta_minutes = int(s_eta)
+                status = "aproximandose"
+                confidence_tag = "Centinela"
+                label = f"{'Tormenta' if s_ts else 'Lluvia'} en {upwind_rain_sentinel.get('station_name', s_icao)} · ~{eta_minutes} min"
+
+        # 15-min sub-hourly timing boost (only if not suppressed as thin cirrus)
+        if not cirrus_filtered and ((next_60m_mm is not None and next_60m_mm >= 0.25) or m15_peak_mm >= 0.25):
+            signals.append("rafaga_precipitacion_15m")
+            if next_60m_mm is not None and cal_precip < 0.1 and next_60m_mm >= 0.15:
+                cal_precip = round(next_60m_mm, 1)
+            cal_prob = max(cal_prob, 45.0)
+            if label is None and onset_local_time is not None:
+                status = "probable"
+                confidence_tag = "15min"
+                label = f"Lluvia prevista desde ~{onset_local_time} hs"
+
+        # Synoptic barometric drop + near-saturated boundary layer
+        if (
+            not cirrus_filtered
+            and qnh_delta_3h_hpa is not None
+            and qnh_delta_3h_hpa <= -1.5
+            and (dew_spread_c is not None and dew_spread_c <= 4.5)
+            and (optically_thick or cal_prob >= 25.0)
+        ):
+            signals.append("caida_presion_humedad_alta")
+            cal_prob = min(90.0, cal_prob + 12.0)
+
+        if label is None:
+            if cirrus_filtered:
+                status = "seco"
+                label = "Nubosidad alta sin lluvia probable"
+            elif cal_prob >= 50.0 or cal_precip >= 0.3:
+                status = "probable"
+            elif cal_prob >= 25.0:
+                status = "baja"
+            else:
+                status = "seco"
+
+    return {
+        "status": status,
+        "label": label,
+        "eta_minutes": eta_minutes,
+        "onset_local_time": onset_local_time,
+        "next_60m_precip_mm": next_60m_mm,
+        "confidence_tag": confidence_tag,
+        "cirrus_filtered": cirrus_filtered,
+        "cooling_rate_20m_c": cooling_20m,
+        "btd_13_15_c": btd_13_15,
+        "dew_point_spread_c": dew_spread_c,
+        "signals": signals,
+        "_calibrated_prob_pct": cal_prob,
+        "_calibrated_precip_mm": cal_precip,
+        "_calibrated_wcode": cal_wcode,
     }
 
 

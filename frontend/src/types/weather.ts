@@ -14,6 +14,20 @@ export interface CityConfig {
 
 export type QnhTrend = 'subiendo' | 'estable' | 'bajando' | 'bajando_rapido' | null;
 
+export interface RainNowcast {
+  status: 'lloviendo' | 'inminente' | 'aproximandose' | 'probable' | 'baja' | 'seco';
+  label?: string | null;
+  eta_minutes?: number | null;
+  onset_local_time?: string | null;
+  next_60m_precip_mm?: number | null;
+  confidence_tag?: string;
+  cirrus_filtered?: boolean;
+  cooling_rate_20m_c?: number | null;
+  btd_13_15_c?: number | null;
+  dew_point_spread_c?: number | null;
+  signals?: string[];
+}
+
 export interface CurrentWeather {
   timestamp_utc: string;
   temperature_c: number;
@@ -37,6 +51,7 @@ export interface CurrentWeather {
   metar_raw: string;
   metar_wx_raw?: string | null;
   is_precipitating_now?: boolean;
+  rain_nowcast?: RainNowcast | null;
 
   // Sprint 2.1 & 2.2 enriched metrics
   qnh_trend?: QnhTrend;
@@ -210,6 +225,7 @@ export interface WeatherPayload {
   updated_at_utc: string;
   summary_one_liner?: string;
   current: CurrentWeather;
+  rain_nowcast?: RainNowcast | null;
   hourly: HourlyForecast[];
   daily: DailyForecast[];
   sentinels?: SentinelStationSummary[];
