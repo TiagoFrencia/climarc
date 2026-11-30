@@ -75,9 +75,9 @@ async def test_briefing_reads_real_hail_and_active_alerts(setup_test_db):
         active_alerts=mock_alerts,
     )
 
-    # Must contain MODERADO (Score: 45/100) and peak window
+    # Must contain MODERADO (45%) and peak window
     assert "MODERADO" in briefing_html
-    assert "45/100" in briefing_html
+    assert "45%" in briefing_html
     assert "21:00 - 23:00" in briefing_html
 
     # Must contain active alert title and not say "Sin alertas activas"

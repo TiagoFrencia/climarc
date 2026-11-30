@@ -59,8 +59,8 @@ export const DailyForecastList: React.FC<DailyForecastListProps> = ({ daily }) =
                   <WeatherIcon code={day.weather_code} isDay={true} className="w-5 h-5" />
                 </div>
 
-                {/* Rain indicator */}
-                <div className="w-14 text-center">
+                {/* Rain & Hail indicator */}
+                <div className="w-16 text-center">
                   {hasRain ? (
                     <div className="flex flex-col items-center">
                       <span className="text-[11px] font-bold text-sky-400 flex items-center gap-0.5">
@@ -75,6 +75,19 @@ export const DailyForecastList: React.FC<DailyForecastListProps> = ({ daily }) =
                     </div>
                   ) : (
                     <span className="text-[10px] text-slate-600 font-medium">0%</span>
+                  )}
+                  {day.hail_prob_max_pct !== undefined && day.hail_prob_max_pct !== null && day.hail_prob_max_pct >= 10 && (
+                    <span
+                      className={`mt-0.5 inline-block px-1 py-0.2 rounded text-[9px] font-bold border ${
+                        day.hail_prob_max_pct >= 65
+                          ? 'bg-rose-950/90 border-rose-700/80 text-rose-200'
+                          : day.hail_prob_max_pct >= 35
+                            ? 'bg-orange-950/85 border-orange-700/80 text-orange-200'
+                            : 'bg-amber-950/80 border-amber-700/80 text-amber-200'
+                      }`}
+                    >
+                      Gr {Math.round(day.hail_prob_max_pct)}%
+                    </span>
                   )}
                 </div>
 

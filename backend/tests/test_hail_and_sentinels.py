@@ -14,6 +14,7 @@ from datetime import datetime, timezone, timedelta
 
 from backend.app.services.hail_service import (
     calculate_wind_shear_0_6km,
+    compute_stage1_hail_probability,
     compute_stage1_step_score,
     score_to_level,
     evaluate_hail_risk,
@@ -74,8 +75,8 @@ def test_wind_shear_vector_calculation():
 
 
 def test_stage1_hail_score_and_levels():
-    """Validates Stage 1 atmospheric hail score normalization (0-100) and categorized risk levels."""
-    # Low / Stable Atmosphere -> sin_riesgo (< 25)
+    """Validates Stage 1 calibrated hail probability (0-95%) and categorized risk levels."""
+    # Low / Stable Atmosphere -> sin_riesgo (< 10%)
     score_low = compute_stage1_step_score(
         cape=50.0,
         shear_kmh=12.0,
@@ -84,34 +85,47 @@ def test_stage1_hail_score_and_levels():
         precip_mm=0.0,
         wrf_nearby_mm=0.0,
     )
-    assert score_low < 25.0
+    assert score_low < 10.0
     assert score_to_level(score_low) == "sin_riesgo"
 
-    # Moderate Convective Risk (CAPE ~900, shear 35 km/h, freezing level 3800m, light rain) -> moderado (25-49)
+    # Dry / Capped Atmosphere (High latent CAPE 1800, strong CIN 250, 0% rain) -> sin_riesgo (< 5%)
+    prob_dry_cap = compute_stage1_hail_probability(
+        cape=1800.0,
+        shear_kmh=55.0,
+        freezing_level_m=3600.0,
+        precip_prob=0.0,
+        precip_mm=0.0,
+        wrf_nearby_mm=0.0,
+        cin_jkg=250.0,
+    )
+    assert prob_dry_cap <= 5.0
+    assert score_to_level(prob_dry_cap) == "sin_riesgo"
+
+    # Moderate Convective Risk (CAPE ~900, shear 35 km/h, freezing level 3800m, storm rain) -> moderado (10-34%)
     score_mod = compute_stage1_step_score(
         cape=900.0,
         shear_kmh=35.0,
         freezing_level_m=3800.0,
-        precip_prob=35.0,
-        precip_mm=0.3,
-        wrf_nearby_mm=0.5,
+        precip_prob=45.0,
+        precip_mm=1.0,
+        wrf_nearby_mm=1.5,
     )
-    assert 25.0 <= score_mod < 50.0
+    assert 10.0 <= score_mod < 35.0
     assert score_to_level(score_mod) == "moderado"
 
-    # High Convective / Hail Risk (CAPE 1800, shear 60 km/h, optimal freezing level 3600m) -> alto (50-74)
+    # High Convective / Hail Risk (CAPE 1800, shear 60 km/h, optimal freezing level 3600m) -> alto (35-64%)
     score_high = compute_stage1_step_score(
         cape=1800.0,
         shear_kmh=60.0,
         freezing_level_m=3600.0,
-        precip_prob=65.0,
-        precip_mm=1.5,
-        wrf_nearby_mm=2.5,
+        precip_prob=70.0,
+        precip_mm=2.5,
+        wrf_nearby_mm=4.0,
     )
-    assert 50.0 <= score_high < 75.0
+    assert 35.0 <= score_high < 65.0
     assert score_to_level(score_high) == "alto"
 
-    # Extreme Severe Supercell Environment (CAPE 3500, shear 95 km/h, optimal freezing level, high WRF nearby) -> extremo (>= 75)
+    # Extreme Severe Supercell Environment (CAPE 3500, shear 95 km/h, optimal freezing level, high WRF nearby) -> extremo (>= 65%)
     score_ext = compute_stage1_step_score(
         cape=3500.0,
         shear_kmh=95.0,
@@ -120,11 +134,11 @@ def test_stage1_hail_score_and_levels():
         precip_mm=8.0,
         wrf_nearby_mm=22.0,
     )
-    assert score_ext >= 75.0
+    assert score_ext >= 65.0
     assert score_to_level(score_ext) == "extremo"
 
     # Real Production Incident (Anti-False-Alarm: CAPE 840 J/kg + Shear 92 km/h + Freezing Level 3777m)
-    # Even with high shear and optimal freezing level, score MUST NOT exceed 45.0 (moderado, NEVER alto)
+    # Even with high shear and optimal freezing level, probability MUST NOT reach alto (>= 35%)
     score_prod_case = compute_stage1_step_score(
         cape=840.0,
         shear_kmh=92.0,
@@ -133,7 +147,7 @@ def test_stage1_hail_score_and_levels():
         precip_mm=3.0,
         wrf_nearby_mm=5.0,
     )
-    assert score_prod_case <= 45.0
+    assert score_prod_case <= 34.0
     level_prod_case = score_to_level(score_prod_case)
     assert level_prod_case in ("sin_riesgo", "moderado")
     assert level_prod_case != "alto"
@@ -176,9 +190,49 @@ async def test_evaluate_hail_risk_real_prod_anti_false_alarm():
     hs.scan_goes19_band13 = mock_quiet_scan
     try:
         res = await hs.evaluate_hail_risk(fake_om, fake_wrf, fake_metar_quiet)
-        assert res["score"] <= 45.0
+        assert res["score"] <= 34.0
+        assert 0 <= res["probability_pct"] <= 34
         assert res["level"] in ("sin_riesgo", "moderado")
         assert res["level"] != "alto"
+        assert res["imminent_hail_alert"] is False
+    finally:
+        hs.scan_goes19_band13 = orig_scan
+
+
+@pytest.mark.anyio
+async def test_evaluate_hail_risk_dry_outlier_model_suppression():
+    """
+    Validates that a single model showing high CAPE on a dry/capped day (0-4% rain prob, 0 mm)
+    does NOT trigger a false moderate hail alert.
+    """
+    now_utc = datetime.now(timezone.utc)
+    t_future = (now_utc + timedelta(hours=3)).strftime("%Y-%m-%dT%H:00:00Z")
+    fake_om = {
+        "hourly": [{
+            "timestamp_utc": t_future,
+            "models": {
+                "ecmwf_ifs025": {"cape_jkg": 2200.0, "wind_speed_kmh": 15.0, "wind_direction_deg": 20.0, "precip_prob_pct": 1.0, "precip_mm": 0.0, "weather_code": 2},
+                "icon_seamless": {"cape_jkg": 950.0, "wind_speed_kmh": 15.0, "wind_direction_deg": 20.0, "precip_prob_pct": 3.0, "precip_mm": 0.0, "weather_code": 3},
+                "gfs_seamless": {"cape_jkg": 240.0, "wind_speed_kmh": 15.0, "wind_direction_deg": 20.0, "precip_prob_pct": 0.0, "precip_mm": 0.0, "convective_inhibition_jkg": 250.0, "weather_code": 3},
+            },
+            "wind_speed_500hPa_kmh": 30.0,
+            "wind_direction_500hPa_deg": 270.0,
+            "freezing_level_height_m": 4400.0,
+        }]
+    }
+    fake_wrf = {"cities": {"rio_cuarto": {"hourly": []}}}
+    fake_metar_quiet = {"SAOC": {"raw_metar": "METAR SAOC 231800Z 02010KT 9999 SKC 26/15 Q1011", "wx_codes": []}}
+
+    import backend.app.services.hail_service as hs
+    orig_scan = hs.scan_goes19_band13
+    async def mock_quiet_scan(*args, **kwargs):
+        return {"available": True, "severe_core_detected": False}
+
+    hs.scan_goes19_band13 = mock_quiet_scan
+    try:
+        res = await hs.evaluate_hail_risk(fake_om, fake_wrf, fake_metar_quiet)
+        assert res["probability_pct"] <= 5
+        assert res["level"] == "sin_riesgo"
         assert res["imminent_hail_alert"] is False
     finally:
         hs.scan_goes19_band13 = orig_scan

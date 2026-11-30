@@ -7,6 +7,7 @@ import {
   Cpu,
   ArrowUp,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Sun,
   Sunrise,
@@ -121,13 +122,20 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
     qnhTrendText = hasDelta ? `→ ${deltaStr}` : '→ Estable';
   }
 
-  // Hail Chip logic: only render if level !== 'sin_riesgo'
-  const hasHailRisk = hailRisk && hailRisk.level !== 'sin_riesgo';
-  let hailBadgeClass = 'bg-amber-950/80 border-amber-600/80 text-amber-200';
-  if (hailRisk?.level === 'alto') {
+  // Hail Chip logic: always render when hailRisk is available, showing calibrated probability (%)
+  const hailProbPct = Math.round(hailRisk?.probability_pct ?? hailRisk?.score ?? 0);
+  const isHailZeroOrLow = !hailRisk || hailRisk.level === 'sin_riesgo';
+  let hailBadgeClass = 'bg-slate-900/75 border-slate-800/80 text-slate-300';
+  let hailLevelLabel = 'Sin riesgo';
+  if (hailRisk?.level === 'moderado') {
+    hailBadgeClass = 'bg-amber-950/80 border-amber-600/80 text-amber-200';
+    hailLevelLabel = 'Moderado';
+  } else if (hailRisk?.level === 'alto') {
     hailBadgeClass = 'bg-orange-950/80 border-orange-600/80 text-orange-200';
+    hailLevelLabel = 'Alto';
   } else if (hailRisk?.level === 'extremo') {
     hailBadgeClass = 'bg-rose-950/90 border-rose-600/90 text-rose-200 animate-pulse';
+    hailLevelLabel = hailRisk.imminent_hail_alert ? 'Inminente' : 'Extremo';
   }
 
   // UV display condition
@@ -181,8 +189,8 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
           </div>
         )}
 
-        {/* Contextual Anti-Hail Chip (Only if hail_risk !== 'sin_riesgo') */}
-        {hasHailRisk && (
+        {/* Anti-Hail Probability Chip (always visible when hailRisk is present) */}
+        {hailRisk && (
           <div className="mb-3">
             <button
               type="button"
@@ -190,8 +198,14 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
               className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl border text-xs font-bold transition-all shadow-sm ${hailBadgeClass}`}
             >
               <div className="flex items-center gap-1.5">
-                <ShieldAlert className="w-4 h-4 shrink-0" />
-                <span>Riesgo Granizo: {hailRisk.level.toUpperCase()} ({hailRisk.score.toFixed(0)} pts)</span>
+                {isHailZeroOrLow ? (
+                  <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  Granizo: {hailProbPct}% · {hailLevelLabel}
+                </span>
               </div>
               <div className="flex items-center gap-1 text-[11px] font-normal opacity-90">
                 <span>{hailRisk.peak_window_local}</span>
@@ -204,6 +218,10 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
               <div className="mt-2 p-3 rounded-2xl bg-slate-950/90 border border-slate-800 text-[11px] space-y-2 animate-in fade-in duration-200">
                 <div className="grid grid-cols-2 gap-2 text-slate-300">
                   <div className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800">
+                    <span className="text-slate-400 block text-[10px]">Probabilidad</span>
+                    <span className="font-bold text-slate-100">{hailProbPct}% ({hailLevelLabel})</span>
+                  </div>
+                  <div className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800">
                     <span className="text-slate-400 block text-[10px]">CAPE Máximo</span>
                     <span className="font-bold text-slate-100">{hailRisk.cape_max} J/kg</span>
                   </div>
@@ -215,8 +233,8 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
                     <span className="text-slate-400 block text-[10px]">Isoterma 0 °C</span>
                     <span className="font-bold text-slate-100">{hailRisk.freezing_level_m} m</span>
                   </div>
-                  <div className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800">
-                    <span className="text-slate-400 block text-[10px]">Tope GOES-19 IR</span>
+                  <div className="col-span-2 p-1.5 rounded-lg bg-slate-900/80 border border-slate-800 flex items-center justify-between">
+                    <span className="text-slate-400 text-[10px]">Tope GOES-19 IR</span>
                     <span className="font-bold text-slate-100">
                       {hailRisk.stage2_details?.min_brightness_temp_c !== null &&
                       hailRisk.stage2_details?.min_brightness_temp_c !== undefined

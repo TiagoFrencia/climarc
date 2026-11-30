@@ -104,17 +104,26 @@ def evaluate_alert_conditions(
 
     # 0. Alerta Antigranizo Etapa 2 (inminente: GOES-19 núcleo severo o granizo en SAOC/SAOR)
     if hail_risk and (hail_risk.get("imminent_hail_alert") or hail_risk.get("sentinel_hail_detected")):
+        hail_prob = float(
+            hail_risk.get("probability_pct")
+            if hail_risk.get("probability_pct") is not None
+            else (hail_risk.get("score") or 0.0)
+        )
         alerts.append({
             "priority": 1,
             "level": "rojo" if hail_risk.get("sentinel_hail_detected") else "naranja",
             "type": "alerta_antigranizo_etapa2",
             "alert_key": "hail:imminent",
-            "title": "Alerta Antigranizo — Inminente",
-            "description": "Núcleo convectivo severo con potencial de granizo detectado en aproximación. Conviene resguardar vehículos inmediatamente.",
+            "title": f"Alerta Antigranizo — Inminente ({hail_prob:.0f}%)",
+            "description": (
+                f"Núcleo convectivo severo con probabilidad de granizo del {hail_prob:.0f}% "
+                "detectado en aproximación. Conviene resguardar vehículos inmediatamente."
+            ),
             "source": "ClimaRC-Antigranizo",
             "details": {
                 "hail_level": hail_risk.get("level"),
                 "hail_score": hail_risk.get("score"),
+                "hail_prob_pct": hail_prob,
                 "cape_max": hail_risk.get("cape_max"),
                 "shear_0_6km_kmh": hail_risk.get("shear_0_6km_kmh"),
                 "peak_window": hail_risk.get("peak_window_local"),
@@ -343,20 +352,26 @@ def evaluate_alert_conditions(
         and not hail_risk.get("imminent_hail_alert")
     ):
         lvl = hail_risk.get("level")
+        hail_prob = float(
+            hail_risk.get("probability_pct")
+            if hail_risk.get("probability_pct") is not None
+            else (hail_risk.get("score") or 0.0)
+        )
         alerts.append({
             "priority": 2,
             "level": "naranja" if lvl == "extremo" else "amarillo",
             "type": "riesgo_granizo_etapa1",
             "alert_key": "hail:preventivo",
-            "title": f"Aviso por potencial de granizo ({lvl})",
+            "title": f"Aviso por probabilidad de granizo ({hail_prob:.0f}% · {lvl})",
             "description": (
-                f"Condiciones atmosféricas propicias para tormentas con granizo en la ventana {hail_risk.get('peak_window_local')}. "
+                f"Probabilidad de granizo del {hail_prob:.0f}% en la ventana {hail_risk.get('peak_window_local')}. "
                 f"CAPE máximo de {hail_risk.get('cape_max')} J/kg y cizalladura de {hail_risk.get('shear_0_6km_kmh')} km/h."
             ),
             "source": "ClimaRC-Antigranizo",
             "details": {
                 "hail_level": lvl,
                 "hail_score": hail_risk.get("score"),
+                "hail_prob_pct": hail_prob,
                 "cape_jkg": hail_risk.get("cape_max"),
                 "shear_kmh": hail_risk.get("shear_0_6km_kmh"),
                 "peak_window": hail_risk.get("peak_window_local"),
@@ -688,7 +703,7 @@ async def check_and_dispatch_cron(
 
         # Evaluate Sentinel Fronts and 2-Stage Hail Risk
         sentinel_front = detect_approaching_front(metar_map, custom_db_path=custom_db_path)
-        hail_risk = await evaluate_hail_risk(open_meteo_res, wrf_res, metar_map, client=client)
+        hail_risk = await evaluate_hail_risk(open_meteo_res, wrf_res, metar_map, client=client, city_key=city_cfg.key)
 
         # Read settings from DB (falling back to config defaults)
         alert_settings = get_alert_settings(custom_path=custom_db_path)
@@ -827,7 +842,7 @@ async def generate_daily_briefing_html(
         if hail_risk is not None:
             hail = hail_risk
         else:
-            hail = await evaluate_hail_risk(forecast, wrf_res, metar_map, client=client)
+            hail = await evaluate_hail_risk(forecast, wrf_res, metar_map, client=client, city_key=city_key)
 
         if active_alerts is None:
             try:
@@ -936,7 +951,11 @@ async def generate_daily_briefing_html(
 
     # Hail info
     h_level = (hail.get("level") or hail.get("stage1_risk_level") or "sin_riesgo").upper()
-    h_score = float(hail.get("score") if hail.get("score") is not None else hail.get("stage1_score", 0.0))
+    h_prob = float(
+        hail.get("probability_pct")
+        if hail.get("probability_pct") is not None
+        else (hail.get("score") if hail.get("score") is not None else hail.get("stage1_score", 0.0))
+    )
     h_window = hail.get("peak_window_local")
     if h_level == "EXTREMO":
         hail_badge = "🔴 EXTREMO"
@@ -968,7 +987,7 @@ async def generate_daily_briefing_html(
     elif h_level in ("ALTO", "EXTREMO") or any(a.get("level") in ("naranja", "rojo") for a in filtered_alerts):
         advice = "Atención: Alerta meteorológica activa en la zona. Mantener resguardo y monitorear la evolución."
     elif h_level == "MODERADO":
-        advice = f"Vigilancia activa por inestabilidad y riesgo moderado de granizo ({h_score:.0f}/100{f' hacia {h_window}' if h_window else ''})."
+        advice = f"Vigilancia activa por inestabilidad y probabilidad moderada de granizo ({h_prob:.0f}%{f' hacia {h_window}' if h_window else ''})."
     elif filtered_alerts:
         advice = "Alerta meteorológica preventiva en la región. Conducir con precaución y asegurar elementos sueltos."
     elif max_precip >= 1.0 or max_prob >= 50.0:
@@ -994,7 +1013,7 @@ async def generate_daily_briefing_html(
     if qnh is not None:
         lines.append(f"🧭 <b>Presión actual:</b> {qnh:.1f} hPa · <i>{tendency_str}</i>")
 
-    hail_line = f"🧊 <b>Riesgo Granizo:</b> {hail_badge} (Score: {h_score:.0f}/100{f' · Pico: {h_window}' if h_window else ''})"
+    hail_line = f"🧊 <b>Prob. Granizo:</b> {hail_badge} (<b>{h_prob:.0f}%</b>{f' · Pico: {h_window}' if h_window else ''})"
     lines.extend([
         "",
         hail_line,

@@ -78,6 +78,7 @@ export interface HourlyForecast {
   ml_applied: boolean;
   wrf_nearby_precip_max_mm: number | null;
   uv_index?: number | null;
+  hail_prob_pct?: number | null;
   models_comparison: {
     ecmwf?: ModelStepData;
     icon?: ModelStepData;
@@ -98,6 +99,7 @@ export interface DailyForecast {
   sunrise_local?: string | null;
   sunset_local?: string | null;
   uv_index_max?: number | null;
+  hail_prob_max_pct?: number | null;
 }
 
 export interface WeatherAlert {
@@ -151,6 +153,7 @@ export interface Stage2Details {
 
 export interface HailRiskEvaluation {
   level: 'sin_riesgo' | 'moderado' | 'alto' | 'extremo';
+  probability_pct?: number;
   score: number;
   peak_window_local: string;
   cape_max: number;
@@ -162,6 +165,7 @@ export interface HailRiskEvaluation {
   cirrus_rejected: boolean;
   explanation: string;
   stage2_details?: Stage2Details;
+  hourly_probabilities?: Record<string, number>;
 }
 
 export interface SentinelStationSummary {

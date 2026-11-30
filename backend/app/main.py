@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List
 
 from fastapi import FastAPI, Query, HTTPException, Request, Header, Depends, BackgroundTasks
@@ -183,7 +183,13 @@ async def get_weather(
         smn_alerts_res = await fetch_smn_alerts(client=client)
 
         # Two-stage hail evaluation (Atmospheric potential + GOES-19 live core scan)
-        hail_risk = await evaluate_hail_risk(open_meteo_res, wrf_res, metar_map, client=client)
+        hail_risk = await evaluate_hail_risk(
+            open_meteo_res,
+            wrf_res,
+            metar_map,
+            client=client,
+            city_key=city_cfg.key,
+        )
 
     # Sentinel stations summary and front detection
     sentinels = get_sentinels_summary(metar_map)
@@ -222,6 +228,30 @@ async def get_weather(
         metar_history_records=metar_history,
         center_brightness_temp_c=center_bt if city_cfg.key == "rio_cuarto" else None,
     )
+
+    # Attach calibrated hail probability (%) to hourly & daily forecast items
+    if hail_risk:
+        h_probs = hail_risk.get("hourly_probabilities") or {}
+        cordoba_tz = timezone(timedelta(hours=-3))
+        daily_hail_max: Dict[str, int] = {}
+        for idx, h_step in enumerate(ensemble["hourly"]):
+            t_utc = h_step.get("timestamp_utc")
+            hp = h_probs.get(t_utc)
+            if idx == 0 and hail_risk.get("imminent_hail_alert"):
+                imminent_p = int(hail_risk.get("probability_pct", hail_risk.get("score", 0)))
+                hp = max(hp or 0, imminent_p)
+            if hp is not None:
+                h_step["hail_prob_pct"] = hp
+                try:
+                    dt_loc = datetime.fromisoformat(t_utc.replace("Z", "+00:00")).astimezone(cordoba_tz)
+                    d_key = dt_loc.strftime("%Y-%m-%d")
+                    daily_hail_max[d_key] = max(daily_hail_max.get(d_key, 0), int(hp))
+                except Exception:
+                    pass
+        for d_step in ensemble["daily"]:
+            d_key = d_step.get("date")
+            if d_key in daily_hail_max:
+                d_step["hail_prob_max_pct"] = daily_hail_max[d_key]
 
     # Executive 1-liner summary
     summary_one_liner = generate_executive_summary(

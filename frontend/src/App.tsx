@@ -13,7 +13,7 @@ import type { WeatherPayload } from './types/weather';
 import { fetchWeather } from './services/api';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 
-const CACHE_SCHEMA_VERSION = 2;
+const CACHE_SCHEMA_VERSION = 3;
 
 interface CachedWeatherEntry {
   version?: number;

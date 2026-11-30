@@ -95,6 +95,9 @@ def format_alert_message(
     if details.get("pressure_drop_hpa") is not None:
         metrics_lines.append(f"• Caída barométrica: <b>{details['pressure_drop_hpa']:.1f} hPa</b>")
 
+    if details.get("hail_prob_pct") is not None:
+        metrics_lines.append(f"• Probabilidad de granizo: <b>{details['hail_prob_pct']:.0f}%</b>")
+
     if details.get("cape_jkg") is not None:
         metrics_lines.append(f"• CAPE convectivo: <b>{details['cape_jkg']:.0f} J/kg</b>")
 

@@ -134,6 +134,22 @@ export const HourlyStrip: React.FC<HourlyStripProps> = ({ hourly }) => {
                   <span>{Math.round(step.wind_gust_kmh)} km/h</span>
                 </div>
 
+                {/* Calibrated Hail Probability (%) when >= 10% */}
+                {step.hail_prob_pct !== undefined && step.hail_prob_pct !== null && step.hail_prob_pct >= 10 && (
+                  <div
+                    title={`Probabilidad estimada de granizo: ${Math.round(step.hail_prob_pct)}%`}
+                    className={`mt-1 w-full py-0.5 px-1 rounded-md border text-[9px] font-bold flex items-center justify-center gap-0.5 shadow-sm ${
+                      step.hail_prob_pct >= 65
+                        ? 'bg-rose-950/90 border-rose-700/80 text-rose-200'
+                        : step.hail_prob_pct >= 35
+                          ? 'bg-orange-950/85 border-orange-700/80 text-orange-200'
+                          : 'bg-amber-950/80 border-amber-700/80 text-amber-200'
+                    }`}
+                  >
+                    <span className="truncate">Granizo {Math.round(step.hail_prob_pct)}%</span>
+                  </div>
+                )}
+
                 {/* WRF 3x3 Neighborhood Convective Warning */}
                 {hasNearbyCore && (
                   <div

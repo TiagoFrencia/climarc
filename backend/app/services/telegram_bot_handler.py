@@ -315,7 +315,11 @@ async def build_granizo_response(client: Optional[httpx.AsyncClient] = None) -> 
     hail = await evaluate_hail_risk(om_res, wrf_res, metar_map, client=client)
 
     level = (hail.get("level") or hail.get("stage1_risk_level") or "sin_riesgo").upper()
-    score = float(hail.get("score") if hail.get("score") is not None else hail.get("stage1_score", 0.0))
+    prob_pct = float(
+        hail.get("probability_pct")
+        if hail.get("probability_pct") is not None
+        else (hail.get("score") if hail.get("score") is not None else hail.get("stage1_score", 0.0))
+    )
     peak = hail.get("peak_window_local") or "Sin ventana de riesgo"
     cape = float(hail.get("cape_max") or hail.get("max_cape_jkg", 0.0))
     shear = float(hail.get("shear_0_6km_kmh") or hail.get("max_shear_0_6km_kmh", 0.0))
@@ -362,8 +366,8 @@ async def build_granizo_response(client: Optional[httpx.AsyncClient] = None) -> 
         "🧊 <b>MÓDULO ANTIGRANIZO — Río Cuarto y Región</b>",
         f"📅 <i>Actualizado: {time_str} hs</i>",
         "",
-        "🛡️ <b>Etapa 1: Potencial Atmosférico (1 a 12h)</b>",
-        f"• Nivel de riesgo: {badge} (Score: <b>{score:.0f}/100</b>)",
+        "🛡️ <b>Etapa 1: Potencial Atmosférico (1 a 18h)</b>",
+        f"• Probabilidad de granizo: {badge} (<b>{prob_pct:.0f}%</b>)",
         f"• Ventana pico: <b>{html.escape(peak)}</b>",
         f"• CAPE máximo: {cape:.0f} J/kg",
         f"• Cizalladura 0–6 km: {shear:.0f} km/h",

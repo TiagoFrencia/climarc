@@ -60,6 +60,8 @@ def test_api_weather_endpoint():
     hail = data["hail_risk"]
     assert "level" in hail
     assert hail["level"] in ("sin_riesgo", "moderado", "alto", "extremo")
+    assert "probability_pct" in hail
+    assert 0 <= hail["probability_pct"] <= 100
     assert "score" in hail
     assert "peak_window_local" in hail
     assert "cape_max" in hail

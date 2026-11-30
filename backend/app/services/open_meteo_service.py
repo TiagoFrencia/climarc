@@ -21,8 +21,9 @@ async def fetch_open_meteo_forecast(
         "longitude": lon,
         "hourly": (
             "temperature_2m,apparent_temperature,relative_humidity_2m,"
-            "precipitation,precipitation_probability,wind_speed_10m,"
+            "precipitation,precipitation_probability,showers,wind_speed_10m,"
             "wind_gusts_10m,wind_direction_10m,surface_pressure,pressure_msl,weather_code,cape,"
+            "convective_inhibition,lifted_index,temperature_700hPa,temperature_500hPa,"
             "wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,uv_index"
         ),
         "daily": (
@@ -67,6 +68,7 @@ async def fetch_open_meteo_forecast(
                 rh2 = _get_series_val(raw_hourly, f"relative_humidity_2m_{m}", idx)
                 precip = _get_series_val(raw_hourly, f"precipitation_{m}", idx)
                 precip_prob = _get_series_val(raw_hourly, f"precipitation_probability_{m}", idx)
+                showers = _get_series_val(raw_hourly, f"showers_{m}", idx)
                 wspd = _get_series_val(raw_hourly, f"wind_speed_10m_{m}", idx)
                 wgst = _get_series_val(raw_hourly, f"wind_gusts_10m_{m}", idx)
                 wdir = _get_series_val(raw_hourly, f"wind_direction_10m_{m}", idx)
@@ -74,6 +76,10 @@ async def fetch_open_meteo_forecast(
                 pmsl = _get_series_val(raw_hourly, f"pressure_msl_{m}", idx)
                 wcode = _get_series_val(raw_hourly, f"weather_code_{m}", idx)
                 cape = _get_series_val(raw_hourly, f"cape_{m}", idx)
+                cin = _get_series_val(raw_hourly, f"convective_inhibition_{m}", idx)
+                li = _get_series_val(raw_hourly, f"lifted_index_{m}", idx)
+                t700 = _get_series_val(raw_hourly, f"temperature_700hPa_{m}", idx)
+                t500 = _get_series_val(raw_hourly, f"temperature_500hPa_{m}", idx)
                 w_500 = _get_series_val(raw_hourly, f"wind_speed_500hPa_{m}", idx)
                 dir_500 = _get_series_val(raw_hourly, f"wind_direction_500hPa_{m}", idx)
                 frz_lvl = _get_series_val(raw_hourly, f"freezing_level_height_{m}", idx)
@@ -85,6 +91,7 @@ async def fetch_open_meteo_forecast(
                     "relative_humidity_pct": rh2,
                     "precip_mm": precip,
                     "precip_prob_pct": precip_prob,
+                    "showers_mm": showers,
                     "wind_speed_kmh": wspd,
                     "wind_gust_kmh": wgst,
                     "wind_direction_deg": wdir,
@@ -92,6 +99,10 @@ async def fetch_open_meteo_forecast(
                     "pressure_msl_hpa": pmsl,
                     "weather_code": wcode,
                     "cape_jkg": cape,
+                    "convective_inhibition_jkg": cin,
+                    "lifted_index": li,
+                    "temperature_700hpa_c": t700,
+                    "temperature_500hpa_c": t500,
                     "wind_speed_500hPa_kmh": w_500,
                     "wind_direction_500hPa_deg": dir_500,
                     "freezing_level_height_m": frz_lvl,
@@ -103,6 +114,10 @@ async def fetch_open_meteo_forecast(
             best_d500 = _first_valid([model_data[m].get("wind_direction_500hPa_deg") for m in ["ecmwf_ifs025", "icon_seamless", "gfs_seamless"]])
             best_frz = _first_valid([model_data[m].get("freezing_level_height_m") for m in ["icon_seamless", "gfs_seamless", "ecmwf_ifs025"]])
             best_uv = _first_valid([model_data[m].get("uv_index") for m in ["gfs_seamless", "icon_seamless", "ecmwf_ifs025"]]) or 0.0
+            best_cin = _first_valid([model_data[m].get("convective_inhibition_jkg") for m in ["gfs_seamless", "icon_seamless", "ecmwf_ifs025"]])
+            best_li = _first_valid([model_data[m].get("lifted_index") for m in ["gfs_seamless", "icon_seamless", "ecmwf_ifs025"]])
+            best_t700 = _first_valid([model_data[m].get("temperature_700hpa_c") for m in ["ecmwf_ifs025", "icon_seamless", "gfs_seamless"]])
+            best_t500 = _first_valid([model_data[m].get("temperature_500hpa_c") for m in ["ecmwf_ifs025", "icon_seamless", "gfs_seamless"]])
 
             hourly_records.append({
                 "timestamp_utc": t_iso,
@@ -110,6 +125,10 @@ async def fetch_open_meteo_forecast(
                 "wind_speed_500hPa_kmh": best_w500,
                 "wind_direction_500hPa_deg": best_d500,
                 "freezing_level_height_m": best_frz,
+                "convective_inhibition_jkg": best_cin,
+                "lifted_index": best_li,
+                "temperature_700hpa_c": best_t700,
+                "temperature_500hpa_c": best_t500,
                 "uv_index": round(best_uv, 1) if best_uv is not None else 0.0,
             })
 
