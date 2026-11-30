@@ -553,3 +553,79 @@ def test_upwind_rain_sentinel_and_minutely_15_nowcast():
     assert ens_cirrus["current"]["rain_nowcast"]["cirrus_filtered"] is True
     assert ens_cirrus["hourly"][0]["precip_prob_pct"] <= 20.0
     assert ens_cirrus["current"]["weather_code"] <= 3
+
+
+def test_fresh_clear_metar_does_not_mask_imminent_storm_or_hail():
+    """
+    Coherence guard: even if METAR reports CAVOK ('clear') within 60 min, an imminent
+    approaching storm (< 35 min) or imminent hail alert in /api/weather must NOT render
+    'Despejado' / 'Noche despejada' alongside a storm/hail banner.
+    """
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    ts0 = now_utc.strftime("%Y-%m-%dT%H:00:00Z")
+
+    om_hourly = [{
+        "timestamp_utc": ts0,
+        "models": {
+            "ecmwf_ifs025": {"temperature_c": 22.0, "relative_humidity_pct": 67.0, "precip_mm": 0.0, "precip_prob_pct": 10.0, "weather_code": 0, "wind_speed_kmh": 18.0},
+            "icon_seamless": {"temperature_c": 22.0, "relative_humidity_pct": 67.0, "precip_mm": 0.0, "precip_prob_pct": 10.0, "weather_code": 0, "wind_speed_kmh": 18.0},
+            "gfs_seamless": {"temperature_c": 22.0, "relative_humidity_pct": 67.0, "precip_mm": 0.0, "precip_prob_pct": 10.0, "weather_code": 0, "wind_speed_kmh": 18.0},
+        },
+    }]
+    fresh_clear_metar = {
+        "icao": "SAOC",
+        "age_minutes": 25.0,
+        "temp_c": 22.0,
+        "dewp_c": 16.0,
+        "sky_condition": "clear",
+        "wx_codes": [],
+        "raw_metar": "METAR SAOC 300700Z 34010KT CAVOK 22/16 Q1011",
+    }
+    sat_imminent = {
+        "available": True,
+        "approaching_storm_detected": True,
+        "approaching_distance_km": 18.0,
+        "approaching_eta_min": 20,
+        "approaching_bearing_cardinal": "SO",
+        "glm_lightning_nearby": True,
+        "optically_thick_storm_cloud": True,
+    }
+    ens = generate_ensemble_forecast(
+        city_key="rio_cuarto",
+        open_meteo_data={"hourly": om_hourly, "minutely_15": [], "daily": []},
+        wrf_data={"wrf_available": False, "cities": {}},
+        metar_data=fresh_clear_metar,
+        reference_time=now_utc,
+        enable_ml=False,
+        satellite_scan=sat_imminent,
+    )
+    assert ens["current"]["weather_code"] >= 80
+    assert ens["current"]["rain_nowcast"]["status"] == "inminente"
+
+    # Also test main.py /api/weather coherence guard when imminent_hail_alert=True
+    from fastapi.testclient import TestClient
+    import backend.app.main as main_mod
+    from backend.app.main import app
+
+    client = TestClient(app)
+    with (
+        patch.object(main_mod, "get_cached_payload", return_value=None),
+        patch.object(main_mod, "set_cached_payload", return_value=None),
+        patch.object(main_mod, "fetch_metar_observations", new=AsyncMock(return_value={"SAOC": fresh_clear_metar})),
+        patch.object(main_mod, "fetch_open_meteo_forecast", new=AsyncMock(return_value={"hourly": om_hourly, "minutely_15": [], "daily": []})),
+        patch.object(main_mod, "read_wrf_forecast", new=AsyncMock(return_value={"wrf_available": False, "cities": {}})),
+        patch.object(main_mod, "fetch_smn_alerts", new=AsyncMock(return_value={"alerts": []})),
+        patch.object(main_mod, "evaluate_hail_risk", new=AsyncMock(return_value={
+            "level": "extremo",
+            "probability_pct": 65,
+            "score": 65,
+            "imminent_hail_alert": True,
+            "peak_window_local": "Próximos 15 - 60 min",
+            "stage2_details": {"available": True, "center_brightness_temp_c": -60.0},
+        })),
+    ):
+        resp = client.get("/api/weather?city=rio_cuarto")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["current"]["weather_code"] >= 95
+        assert payload["hourly"][0]["weather_code"] >= 95

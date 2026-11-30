@@ -60,7 +60,12 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
   const [isHailExpanded, setIsHailExpanded] = useState<boolean>(false);
 
   const isDay = isDaylightInArgentina(current.timestamp_utc);
-  const condition = getWeatherCondition(current.weather_code, isDay);
+  // If hail is imminent, override the condition label/icon regardless of weather_code
+  // (backend also sets code=96 in this case, but this guards against any caching lag)
+  const rawCondition = getWeatherCondition(current.weather_code, isDay);
+  const condition: ReturnType<typeof getWeatherCondition> = hailRisk?.imminent_hail_alert
+    ? { label: 'Tormenta con granizo', iconName: 'cloud-lightning' }
+    : rawCondition;
   const windDirCardinal = degreesToCardinal(current.wind_direction_deg);
 
   // Precipitation info: check hourly[0] and nextHour
@@ -271,7 +276,7 @@ export const HeroCurrent: React.FC<HeroCurrentProps> = ({
 
           <div className="flex flex-col items-center justify-center p-3 rounded-2xl bg-slate-800/40 border border-slate-700/40">
             <WeatherIcon
-              code={current.weather_code}
+              code={hailRisk?.imminent_hail_alert ? 96 : current.weather_code}
               isDay={isDay}
               className="w-16 h-16 drop-shadow-md"
             />

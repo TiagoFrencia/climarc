@@ -267,6 +267,23 @@ async def get_weather(
             if d_key in daily_hail_max:
                 d_step["hail_prob_max_pct"] = daily_hail_max[d_key]
 
+    # ── Weather-code coherence guard ─────────────────────────────────────────
+    # If the hail engine declared an imminent hail alert (probability_pct ≥ 50 %
+    # and GOES-19 / NWP storm signature confirmed) but the METAR sky-override
+    # already downgraded weather_code to 0-3 (clear/few/scattered/cloudy),
+    # the app showed "Noche despejada" alongside a red hail banner — an obvious
+    # contradiction.  Force the current block to at least WMO 96 (Tormenta con
+    # granizo) so the icon, label and description all match the alert.
+    if hail_risk and hail_risk.get("imminent_hail_alert"):
+        cur = ensemble["current"]
+        if cur.get("weather_code", 0) < 95:
+            cur["weather_code"] = 96  # Tormenta severa con granizo
+            # Also propagate into the first hourly slot (h0) so consistency holds
+            if ensemble["hourly"]:
+                h0_step = ensemble["hourly"][0]
+                if h0_step.get("weather_code", 0) < 95:
+                    h0_step["weather_code"] = 96
+
     # Executive 1-liner summary
     summary_one_liner = generate_executive_summary(
         current=ensemble["current"],

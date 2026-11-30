@@ -1050,7 +1050,23 @@ def generate_ensemble_forecast(
             or any("TS" in c for c in cleaned_wx_codes if c)
         ) if metar_data else False
 
-        if metar_data and not raw_has_precip and not has_thunder:
+        # Satellite approaching-storm guard: if GOES-19 sees a rapidly developing
+        # or approaching convective storm, do NOT let the METAR clear-sky report
+        # override the weather_code — that would produce "Noche despejada" while a
+        # hail/storm banner is active.
+        sat_approaching = bool(
+            satellite_scan and (
+                satellite_scan.get("approaching_storm_detected")
+                or satellite_scan.get("rapid_convective_growth")
+                or satellite_scan.get("optically_thick_storm_cloud")
+                or (satellite_scan.get("glm_lightning_overhead"))
+                or (satellite_scan.get("glm_lightning_nearby")
+                    and satellite_scan.get("center_brightness_temp_c") is not None
+                    and satellite_scan.get("center_brightness_temp_c") <= -30.0)
+            )
+        )
+
+        if metar_data and not raw_has_precip and not has_thunder and not sat_approaching:
             if is_fresh_60 and h0["weather_code"] >= 51:
                 if sky_cond == "clear":
                     h0["weather_code"] = 0
@@ -1572,7 +1588,7 @@ def compute_rain_nowcast_assessment(
             signals.append(f"celda_acercandose_{eta_minutes}m")
             floor_prob = 75.0 if eta_minutes <= 45 else 60.0
             cal_prob = max(cal_prob, floor_prob)
-            if not is_fresh_metar and cal_wcode < 80:
+            if (not is_fresh_metar or eta_minutes <= 35) and cal_wcode < 80:
                 cal_wcode = 95 if glm_nearby else 80
 
         if rapid_growth and not cirrus_filtered:
