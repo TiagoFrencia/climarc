@@ -43,10 +43,13 @@ CORDOBA_TZ = timezone(timedelta(hours=-3))
 # RealEarth Endpoints
 REALEARTH_TIMES_URL = "https://realearth.ssec.wisc.edu/api/times?products=G19-ABI-FD-BAND13"
 REALEARTH_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/G19-ABI-FD-BAND13/6/{tx}/{ty}.png?time={time}"
+REALEARTH_GLM_TIMES_URL = "https://realearth.ssec.wisc.edu/api/times?products=glmgroupdensity"
+REALEARTH_GLM_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/glmgroupdensity/6/{tx}/{ty}.png?time={time}"
 
 # Calibrated Thresholds from RealEarth Legend (Gray = 88 - 1.51 * T_c)
-PIXEL_THRESHOLD_SEVERE = 179   # -60 °C
-PIXEL_THRESHOLD_EXTREME = 195  # -70 °C
+PIXEL_THRESHOLD_COLD_CLOUD = 149  # -40 °C
+PIXEL_THRESHOLD_SEVERE = 179      # -60 °C
+PIXEL_THRESHOLD_EXTREME = 195     # -70 °C
 
 # In-memory cache for satellite scan keyed by tile/pixel sector
 _SATELLITE_SCAN_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -308,13 +311,24 @@ async def scan_goes19_band13(
         "severe_pixels_pct": 0.0,
         "min_brightness_temp_c": None,
         "center_brightness_temp_c": None,
+        "local_min_brightness_temp_c": None,
+        "local_cold_coverage_pct": 0.0,
+        "glm_local_pixels": 0,
+        "glm_sector_pixels": 0,
+        "glm_lightning_overhead": False,
+        "glm_lightning_nearby": False,
         "timestamp_str": None,
     }
 
     try:
-        # 1. Fetch latest times
-        r_times = await client.get(REALEARTH_TIMES_URL, headers={"User-Agent": settings.USER_AGENT})
-        if r_times.status_code != 200:
+        # 1. Fetch latest times for GOES-19 Band 13 and GLM Lightning concurrently
+        import asyncio
+        r_times, r_glm_times = await asyncio.gather(
+            client.get(REALEARTH_TIMES_URL, headers={"User-Agent": settings.USER_AGENT}),
+            client.get(REALEARTH_GLM_TIMES_URL, headers={"User-Agent": settings.USER_AGENT}),
+            return_exceptions=True,
+        )
+        if isinstance(r_times, Exception) or r_times.status_code != 200:
             return result
 
         times_data = r_times.json()
@@ -325,12 +339,30 @@ async def scan_goes19_band13(
         latest_time = t_list[-1]
         tile_url = REALEARTH_TILE_TEMPLATE.format(tx=tx, ty=ty, time=latest_time)
 
-        # 2. Download tile
-        r_tile = await client.get(tile_url, headers={"User-Agent": settings.USER_AGENT})
-        if r_tile.status_code != 200 or len(r_tile.content) < 500:
+        glm_tile_url = None
+        if not isinstance(r_glm_times, Exception) and r_glm_times.status_code == 200:
+            try:
+                glm_list = r_glm_times.json().get("glmgroupdensity", [])
+                if glm_list:
+                    glm_tile_url = REALEARTH_GLM_TILE_TEMPLATE.format(tx=tx, ty=ty, time=glm_list[-1])
+            except Exception:
+                glm_tile_url = None
+
+        # 2. Download Band 13 tile (and GLM tile if available)
+        if glm_tile_url:
+            r_tile, r_glm_tile = await asyncio.gather(
+                client.get(tile_url, headers={"User-Agent": settings.USER_AGENT}),
+                client.get(glm_tile_url, headers={"User-Agent": settings.USER_AGENT}),
+                return_exceptions=True,
+            )
+        else:
+            r_tile = await client.get(tile_url, headers={"User-Agent": settings.USER_AGENT})
+            r_glm_tile = None
+
+        if isinstance(r_tile, Exception) or r_tile.status_code != 200 or len(r_tile.content) < 500:
             return result
 
-        # 3. Process with Pillow and NumPy
+        # 3. Process Band 13 with Pillow and NumPy
         img = Image.open(io.BytesIO(r_tile.content)).convert("L")
         arr = np.array(img)
 
@@ -353,6 +385,15 @@ async def scan_goes19_band13(
         max_px = int(np.max(sector))
         min_temp_c = round((88.0 - max_px) / 1.51, 1)
 
+        # Local ~20 km box centered on target coordinate
+        lx_min = max(0, px - 10)
+        lx_max = min(256, px + 11)
+        ly_min = max(0, py - 10)
+        ly_max = min(256, py + 11)
+        local_box = arr[ly_min:ly_max, lx_min:lx_max]
+        local_min_temp_c = round((88.0 - int(np.max(local_box))) / 1.51, 1) if local_box.size else min_temp_c
+        local_cold_coverage_pct = round((int(np.sum(local_box >= PIXEL_THRESHOLD_COLD_CLOUD)) / max(1, local_box.size)) * 100.0, 1)
+
         # Center brightness temp for clear-sky physical check (3x3 px block centered on target)
         cx_min = max(0, px - 1)
         cx_max = min(256, px + 2)
@@ -361,6 +402,23 @@ async def scan_goes19_band13(
         center_block = arr[cy_min:cy_max, cx_min:cx_max]
         mean_center_px = float(np.mean(center_block))
         center_brightness_temp_c = round((88.0 - mean_center_px) / 1.51, 1)
+
+        # 4. Process GLM Lightning tile (alpha channel > 0 indicates active flashes)
+        glm_local_pixels = 0
+        glm_sector_pixels = 0
+        if r_glm_tile is not None and not isinstance(r_glm_tile, Exception) and r_glm_tile.status_code == 200 and len(r_glm_tile.content) > 100:
+            try:
+                glm_img = Image.open(io.BytesIO(r_glm_tile.content)).convert("RGBA")
+                glm_arr = np.array(glm_img)
+                if glm_arr.shape[0] >= 256 and glm_arr.shape[1] >= 256:
+                    alpha = glm_arr[:, :, 3]
+                    glm_local_pixels = int(np.sum(alpha[ly_min:ly_max, lx_min:lx_max] > 0))
+                    glm_sector_pixels = int(np.sum(alpha[y_min:y_max, x_min:x_max] > 0))
+            except Exception:
+                pass
+
+        glm_lightning_overhead = glm_local_pixels >= 3
+        glm_lightning_nearby = glm_lightning_overhead or glm_sector_pixels >= 8
 
         # Detection criteria: at least 4 contiguous or total severe pixels in the sector (~16 km² cell)
         has_severe = severe_pixels >= 4
@@ -375,6 +433,12 @@ async def scan_goes19_band13(
             "severe_pixels_pct": severe_pct,
             "min_brightness_temp_c": min_temp_c,
             "center_brightness_temp_c": center_brightness_temp_c,
+            "local_min_brightness_temp_c": local_min_temp_c,
+            "local_cold_coverage_pct": local_cold_coverage_pct,
+            "glm_local_pixels": glm_local_pixels,
+            "glm_sector_pixels": glm_sector_pixels,
+            "glm_lightning_overhead": glm_lightning_overhead,
+            "glm_lightning_nearby": glm_lightning_nearby,
             "timestamp_str": latest_time,
         }
 
@@ -423,6 +487,7 @@ async def evaluate_hail_risk(
     now_local = datetime.now(CORDOBA_TZ)
     future_hourly_18h = []
     future_hourly_48h = []
+    immediate_timestamps = set()
     for h_item in om_hourly:
         t_utc_str = h_item.get("timestamp_utc", "")
         try:
@@ -432,15 +497,21 @@ async def evaluate_hail_risk(
                 future_hourly_48h.append(h_item)
                 if dt_loc <= now_local + timedelta(hours=18):
                     future_hourly_18h.append(h_item)
+                if dt_loc <= now_local + timedelta(hours=3):
+                    immediate_timestamps.add(t_utc_str)
         except Exception:
             pass
 
     # Fallback if timestamps are synthetic (unit test fixtures)
+    using_synthetic_window = not bool(future_hourly_18h)
     eval_window_18h = future_hourly_18h if future_hourly_18h else (om_hourly[:18] if len(om_hourly) >= 18 else om_hourly)
     eval_window_48h = future_hourly_48h if future_hourly_48h else om_hourly[:48]
     eval_18h_timestamps = {h.get("timestamp_utc") for h in eval_window_18h if h.get("timestamp_utc")}
+    if using_synthetic_window:
+        immediate_timestamps = {h.get("timestamp_utc") for h in eval_window_18h[:3] if h.get("timestamp_utc")}
 
     steps_scores: List[Tuple[str, float, float, float, float]] = []
+    immediate_scores: List[float] = []
     hourly_probabilities: Dict[str, int] = {}
     max_cape = 0.0
     max_shear = 0.0
@@ -538,6 +609,8 @@ async def evaluate_hail_risk(
                 frz_sum += fl
                 frz_counts += 1
             steps_scores.append((t_utc, step_prob, step_cape_ens, shear, fl if fl is not None else 3500.0))
+            if t_utc in immediate_timestamps or not t_utc:
+                immediate_scores.append(step_prob)
 
     if frz_counts > 0:
         avg_frz_lvl = round(frz_sum / frz_counts, 0)
@@ -552,6 +625,8 @@ async def evaluate_hail_risk(
 
     peak_score = round(peak_score, 1)
     peak_level = score_to_level(peak_score)
+    immediate_score = round(max(immediate_scores), 1) if immediate_scores else peak_score
+    immediate_level = score_to_level(immediate_score)
 
     # Compute peak window formatted in Córdoba local time
     peak_window_local = "Sin ventana de riesgo"
@@ -620,6 +695,7 @@ async def evaluate_hail_risk(
         sat_scan = await scan_goes19_band13(client=client, lat=scan_lat, lon=scan_lon)
     goes_severe_core = sat_scan.get("severe_core_detected", False)
     goes_extreme_core = sat_scan.get("extreme_core_detected", False)
+    glm_lightning_nearby = sat_scan.get("glm_lightning_nearby", False)
 
     # Step 4: Mandatory Anti-False-Positive Filter & Real-Time Probability Fusion
     imminent_hail_active = False
@@ -639,7 +715,9 @@ async def evaluate_hail_risk(
             f"{sentinel_hail_station} con precipitación de granizo/graupel (GR/GS)."
         )
     elif goes_severe_core:
-        if peak_level in ("moderado", "alto", "extremo"):
+        if immediate_level in ("moderado", "alto", "extremo") or (
+            goes_extreme_core and glm_lightning_nearby and peak_level in ("moderado", "alto", "extremo")
+        ):
             imminent_hail_active = True
             if goes_extreme_core:
                 final_prob = max(final_prob, 82.0)
@@ -652,11 +730,16 @@ async def evaluate_hail_risk(
                 f"Probabilidad estimada del {round(final_prob):.0f}% con CAPE de {round(best_step_cape_ens or max_cape, 0)} J/kg "
                 f"y cizalladura de {round(best_step_shear or max_shear, 0)} km/h."
             )
+        elif glm_lightning_nearby:
+            explanation = (
+                f"Tormenta eléctrica activa en la región (topes GOES-19 {sat_scan.get('min_brightness_temp_c')} °C y rayos GLM), "
+                f"pero sin potencial dinámico inmediato para granizo severo (riesgo actual {round(immediate_score):.0f}%, ventana pico {peak_window_local})."
+            )
         else:
             cirrus_rejected = True
             explanation = (
-                "Tope frío detectado satelitalmente pero descartado para granizo: atmósfera estable o sin disparo convectivo "
-                f"(probabilidad {round(final_prob):.0f}%, CAPE {round(max_cape, 0)} J/kg). Cirros altos sin riesgo."
+                "Tope frío detectado satelitalmente pero descartado para granizo: atmósfera estable o sin disparo convectivo inmediato "
+                f"(potencial inmediato {round(immediate_score):.0f}%, CAPE {round(max_cape, 0)} J/kg). Cirros o yunque residual sin riesgo de granizo."
             )
     else:
         if peak_level in ("alto", "extremo"):

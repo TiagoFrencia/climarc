@@ -17,7 +17,7 @@ from backend.app.services.ensemble_engine import (
 )
 from backend.app.services.local_alerts_detector import detect_local_alerts, slice_upcoming_hours
 from backend.app.services.sentinel_service import detect_approaching_front
-from backend.app.services.hail_service import _latlon_to_tile_pixel_z6
+from backend.app.services.hail_service import _latlon_to_tile_pixel_z6, evaluate_hail_risk
 from backend.app.services.telegram_bot_handler import build_ahora_response, build_noche_response
 from backend.app.services.alerts_service import evaluate_alert_conditions, generate_daily_briefing_html
 
@@ -260,3 +260,93 @@ def test_db_rain_audit_and_goes19_coords(tmp_path):
     assert (rc_tx, rc_ty, rc_px, rc_py) == (20, 38, 143, 63)
     cba_tx, cba_ty, _, _ = _latlon_to_tile_pixel_z6(-31.4201, -64.1888)
     assert (cba_tx, cba_ty) == (20, 37)
+
+
+def test_nighttime_stale_metar_goes_glm_storm_and_hail_immediate_filter():
+    """
+    When SAOC is closed overnight (>60 min) and NWP models say clear/0mm,
+    live GOES-19 (-56 C) + GLM lightning must override clear sky to active storm (wc=95),
+    while Stage 2 hail must NOT trigger 65% imminent hail if 0-3h convective hail potential is 0%.
+    """
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    om_hourly = []
+    for h in range(18):
+        ts = (now_utc + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00:00Z")
+        # Immediate 0-3h: calm/dry in NWP. 12-15h later: mild 12% afternoon instability.
+        is_afternoon = (12 <= h <= 15)
+        om_hourly.append({
+            "timestamp_utc": ts,
+            "models": {
+                "ecmwf_ifs025": {"temperature_c": 22.0, "precip_mm": 0.5 if is_afternoon else 0.0, "precip_prob_pct": 50.0 if is_afternoon else 5.0, "weather_code": 0, "wind_speed_kmh": 15.0, "cape_jkg": 1000.0 if is_afternoon else 80.0},
+                "icon_seamless": {"temperature_c": 22.0, "precip_mm": 0.5 if is_afternoon else 0.0, "precip_prob_pct": 50.0 if is_afternoon else 5.0, "weather_code": 0, "wind_speed_kmh": 15.0, "cape_jkg": 1000.0 if is_afternoon else 80.0},
+                "gfs_seamless": {"temperature_c": 22.0, "precip_mm": 0.5 if is_afternoon else 0.0, "precip_prob_pct": 50.0 if is_afternoon else 5.0, "weather_code": 0, "wind_speed_kmh": 15.0, "cape_jkg": 1000.0 if is_afternoon else 80.0},
+            },
+            "wind_speed_500hPa_kmh": 55.0 if is_afternoon else 25.0,
+            "wind_direction_500hPa_deg": 270.0,
+            "freezing_level_height_m": 3600.0,
+        })
+
+    stale_saoc = {
+        "icao": "SAOC",
+        "age_minutes": 420.0,
+        "temp_c": 27.0,
+        "wind_speed_kmh": 24.0,
+        "sky_condition": "broken",
+        "wx_codes": [],
+        "raw_metar": "METAR SAOC 300000Z 02013KT 9999 FEW040 BKN100 27/15 Q1011",
+    }
+    sat_scan = {
+        "available": True,
+        "severe_core_detected": True,
+        "extreme_core_detected": False,
+        "min_brightness_temp_c": -62.9,
+        "center_brightness_temp_c": -56.4,
+        "local_min_brightness_temp_c": -60.3,
+        "local_cold_coverage_pct": 100.0,
+        "glm_local_pixels": 28,
+        "glm_sector_pixels": 294,
+        "glm_lightning_overhead": True,
+        "glm_lightning_nearby": True,
+    }
+
+    ens = generate_ensemble_forecast(
+        city_key="rio_cuarto",
+        open_meteo_data={"hourly": om_hourly, "daily": []},
+        wrf_data={"wrf_available": False, "cities": {}},
+        metar_data=stale_saoc,
+        reference_time=now_utc,
+        enable_ml=False,
+        center_brightness_temp_c=-56.4,
+        satellite_scan=sat_scan,
+    )
+    assert ens["current"]["weather_code"] == 95
+    assert ens["current"]["is_precipitating_now"] is True
+    assert ens["hourly"][0]["precip_prob_pct"] >= 85.0
+
+    # Cloud-only (-25 C, no lightning) must switch clear 0 -> overcast 3
+    ens_cloudy = generate_ensemble_forecast(
+        city_key="rio_cuarto",
+        open_meteo_data={"hourly": om_hourly, "daily": []},
+        wrf_data={"wrf_available": False, "cities": {}},
+        metar_data=stale_saoc,
+        reference_time=now_utc,
+        enable_ml=False,
+        center_brightness_temp_c=-25.0,
+        satellite_scan={"center_brightness_temp_c": -25.0, "local_min_brightness_temp_c": -25.0, "glm_lightning_overhead": False, "glm_lightning_nearby": False},
+    )
+    assert ens_cloudy["current"]["weather_code"] == 3
+
+    # Stage 2 hail must NOT fire 65% imminent alert when immediate 0-3h hail risk is 0%
+    async def _run_hail():
+        import backend.app.services.hail_service as hs
+        with patch.object(hs, "scan_goes19_band13", new=AsyncMock(return_value=sat_scan)):
+            res_hail = await evaluate_hail_risk(
+                {"hourly": om_hourly},
+                {"cities": {"rio_cuarto": {"hourly": []}}},
+                {"SAOC": stale_saoc},
+                city_key="rio_cuarto",
+            )
+            assert res_hail["imminent_hail_alert"] is False
+            assert res_hail["probability_pct"] < 65
+
+    asyncio.run(_run_hail())

@@ -305,6 +305,7 @@ def generate_ensemble_forecast(
     enable_ml: bool = True,
     metar_history_records: Optional[List[Dict[str, Any]]] = None,
     center_brightness_temp_c: Optional[float] = None,
+    satellite_scan: Optional[Dict[str, Any]] = None,
     custom_db_path: Optional[str] = None,
     database_url: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1044,23 +1045,60 @@ def generate_ensemble_forecast(
                 if not goes_cold_active:
                     h0["weather_code"] = 3
 
-        # GOES-19 Band 13 Satellite Clear Sky Physical Check:
-        # If not precipitating now, and center_brightness_temp_c is available and
-        # (current.temperature_c - center_brightness_temp_c) <= 8.0 °C (satellite IR is measuring warm ground / open sky,
-        # not cold cloud tops of precipitating systems), and model was forcing rain/storm (>= 51):
-        # Correct weather_code to 1 (or 2 if scattered) to eliminate ghost rains when front left.
+        # Bidirectional GOES-19 Band 13 + GLM Lightning Satellite Nowcast:
+        # 1. Clear-sky check: if IR sees warm ground (T_sup - TB <= 8.0 °C), clear model ghost rain.
+        # 2. Nighttime / Stale-METAR blind-spot fill: when METAR is absent or > 60 min old (e.g. SAOC closed overnight),
+        #    use live GOES-19 cloud-top temp + GOES-East GLM lightning to detect active storm/rain/overcast.
+        sat_center_bt = center_brightness_temp_c
+        if sat_center_bt is None and satellite_scan:
+            sat_center_bt = satellite_scan.get("center_brightness_temp_c")
+
+        satellite_storm_active = False
         if (
             not is_precipitating_now
-            and center_brightness_temp_c is not None
+            and sat_center_bt is not None
             and h0["weather_code"] >= 51
         ):
-            temp_diff = h0["temperature_c"] - center_brightness_temp_c
+            temp_diff = h0["temperature_c"] - sat_center_bt
             if temp_diff <= 8.0:
                 h0["weather_code"] = 2 if sky_cond == "scattered" else 1
+
+        if not is_fresh_60 and not is_precipitating_now and (satellite_scan or sat_center_bt is not None):
+            local_min_bt = (satellite_scan or {}).get("local_min_brightness_temp_c")
+            if local_min_bt is None:
+                local_min_bt = sat_center_bt
+            cold_cov = float((satellite_scan or {}).get("local_cold_coverage_pct") or 0.0)
+            glm_overhead = bool((satellite_scan or {}).get("glm_lightning_overhead"))
+            glm_nearby = bool((satellite_scan or {}).get("glm_lightning_nearby"))
+
+            if glm_overhead and local_min_bt is not None and local_min_bt <= -30.0:
+                h0["weather_code"] = 95
+                h0["precip_prob_pct"] = max(h0["precip_prob_pct"], 85.0)
+                if local_min_bt <= -42.0:
+                    is_precipitating_now = True
+                    satellite_storm_active = True
+                    metar_wx_raw = metar_wx_raw or "GOES-19 + Rayos GLM"
+            elif glm_nearby and sat_center_bt is not None and sat_center_bt <= -40.0:
+                if h0["weather_code"] < 51:
+                    h0["weather_code"] = 80
+                h0["precip_prob_pct"] = max(h0["precip_prob_pct"], 70.0)
+                if local_min_bt is not None and local_min_bt <= -52.0 and cold_cov >= 70.0:
+                    is_precipitating_now = True
+                    satellite_storm_active = True
+                    metar_wx_raw = metar_wx_raw or "GOES-19 + Rayos GLM"
+            elif sat_center_bt is not None and sat_center_bt <= -45.0 and cold_cov >= 60.0:
+                if h0["weather_code"] < 51:
+                    h0["weather_code"] = 80
+                h0["precip_prob_pct"] = max(h0["precip_prob_pct"], 55.0)
+                satellite_storm_active = True
+            elif sat_center_bt is not None and (sat_center_bt <= -15.0 or (h0["temperature_c"] - sat_center_bt) >= 25.0):
+                if h0["weather_code"] < 3:
+                    h0["weather_code"] = 3
 
         # If not precipitating now and step 0 still carries a dry-hour model rain code, downgrade after METAR/GOES checks
         if (
             not is_precipitating_now
+            and not satellite_storm_active
             and h0["weather_code"] >= 51
             and h0.get("precip_mm", 0.0) < 0.05
             and h0.get("precip_prob_pct", 0.0) < 35.0

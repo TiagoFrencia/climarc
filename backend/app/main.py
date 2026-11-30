@@ -229,6 +229,7 @@ async def get_weather(
         lon=city_cfg.lon,
         metar_history_records=metar_history,
         center_brightness_temp_c=center_bt,
+        satellite_scan=hail_risk.get("stage2_details") if hail_risk else None,
     )
 
     # Attach calibrated hail probability (%) to hourly & daily forecast items
