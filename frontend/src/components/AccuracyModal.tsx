@@ -60,6 +60,10 @@ export const AccuracyModal: React.FC<AccuracyModalProps> = ({
     icon_seamless: 0.15,
     gfs_seamless: 0.15,
   };
+  const showWrfWeight = currentWeights.wrf_smn !== undefined && currentWeights.wrf_smn > 0;
+  const hasRainAudit = leaderboard.some(
+    (m) => m.rain_accuracy_pct !== null && m.rain_accuracy_pct !== undefined
+  );
 
   const isAdaptiveActive = Boolean(accuracy?.adaptive_weights_active);
   const samplesAcc =
@@ -150,31 +154,35 @@ export const AccuracyModal: React.FC<AccuracyModalProps> = ({
 
                 {/* Percentage Distribution Pill */}
                 <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800 text-[11px] flex items-center justify-around text-center text-slate-300">
-                  <div>
-                    <span className="text-[10px] text-slate-500 block">WRF 4km</span>
-                    <span className="font-bold text-sky-400">
-                      {Math.round((currentWeights.wrf_smn ?? 0.35) * 100)}%
-                    </span>
-                  </div>
-                  <div className="text-slate-700">|</div>
+                  {showWrfWeight && (
+                    <>
+                      <div>
+                        <span className="text-[10px] text-slate-500 block">WRF 4km</span>
+                        <span className="font-bold text-sky-400">
+                          {Math.round((currentWeights.wrf_smn ?? 0) * 100)}%
+                        </span>
+                      </div>
+                      <div className="text-slate-700">|</div>
+                    </>
+                  )}
                   <div>
                     <span className="text-[10px] text-slate-500 block">ECMWF IFS</span>
                     <span className="font-bold text-sky-400">
-                      {Math.round((currentWeights.ecmwf_ifs025 ?? 0.35) * 100)}%
+                      {Math.round((currentWeights.ecmwf_ifs025 ?? 0.55) * 100)}%
                     </span>
                   </div>
                   <div className="text-slate-700">|</div>
                   <div>
                     <span className="text-[10px] text-slate-500 block">ICON</span>
                     <span className="font-bold text-sky-400">
-                      {Math.round((currentWeights.icon_seamless ?? 0.15) * 100)}%
+                      {Math.round((currentWeights.icon_seamless ?? 0.25) * 100)}%
                     </span>
                   </div>
                   <div className="text-slate-700">|</div>
                   <div>
                     <span className="text-[10px] text-slate-500 block">GFS</span>
                     <span className="font-bold text-sky-400">
-                      {Math.round((currentWeights.gfs_seamless ?? 0.15) * 100)}%
+                      {Math.round((currentWeights.gfs_seamless ?? 0.20) * 100)}%
                     </span>
                   </div>
                   {currentWeights.ecmwf_aifs025 !== undefined && (
@@ -212,6 +220,9 @@ export const AccuracyModal: React.FC<AccuracyModalProps> = ({
                         <th className="pb-1.5 font-semibold">Modelo</th>
                         <th className="pb-1.5 font-semibold text-right">MAE Temp</th>
                         <th className="pb-1.5 font-semibold text-right">MAE Viento</th>
+                        {hasRainAudit && (
+                          <th className="pb-1.5 font-semibold text-right">Lluvia</th>
+                        )}
                         <th className="pb-1.5 font-semibold text-right">Muestras</th>
                       </tr>
                     </thead>
@@ -241,6 +252,13 @@ export const AccuracyModal: React.FC<AccuracyModalProps> = ({
                                 ? `${m.mae_wind_kmh} km/h`
                                 : '--'}
                             </td>
+                            {hasRainAudit && (
+                              <td className="py-1.5 text-right text-sky-400 font-medium">
+                                {m.rain_accuracy_pct !== null && m.rain_accuracy_pct !== undefined
+                                  ? `${m.rain_accuracy_pct}%`
+                                  : '--'}
+                              </td>
+                            )}
                             <td className="py-1.5 text-right text-slate-400">
                               {m.samples_count}
                             </td>
@@ -248,7 +266,7 @@ export const AccuracyModal: React.FC<AccuracyModalProps> = ({
                         ))
                       ) : (
                         <tr>
-                          <td colSpan={4} className="py-4 text-center text-slate-500">
+                          <td colSpan={hasRainAudit ? 5 : 4} className="py-4 text-center text-slate-500">
                             Aún no hay suficientes muestras auditadas en este período.
                           </td>
                         </tr>

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 from ..database import get_metar_history
+from .metar_service import strip_recent_metar_weather
 
 # Coordinates of Reference (Río Cuarto City Center / Airport)
 RIO_CUARTO_LAT = -33.1232
@@ -200,8 +201,8 @@ def detect_approaching_front(
         if not obs or obs.get("temp_c") is None:
             continue
 
-        raw = (obs.get("raw_metar") or "").upper()
-        codes = [c.upper() for c in obs.get("wx_codes", [])]
+        raw = strip_recent_metar_weather(obs.get("raw_metar"))
+        codes = [strip_recent_metar_weather(str(c)) for c in obs.get("wx_codes", []) if strip_recent_metar_weather(str(c))]
         temp_c = obs.get("temp_c")
         wspd = obs.get("wind_speed_kmh") or 0.0
         wgst = obs.get("wind_gust_kmh") or 0.0

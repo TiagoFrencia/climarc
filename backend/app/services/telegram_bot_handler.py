@@ -36,6 +36,7 @@ from .wrf_reader_service import read_wrf_forecast
 from .hail_service import evaluate_hail_risk
 from .route_service import get_route_weather
 from .satellite_image_service import generate_goes19_telegram_image
+from .ensemble_engine import summarize_overnight_window
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,11 @@ async def build_ahora_response(client: Optional[httpx.AsyncClient] = None) -> st
     temp_c = saoc.get("temp_c") if saoc else None
     wind_kmh = saoc.get("wind_speed_kmh") if saoc else None
     gust_kmh = saoc.get("wind_gust_kmh") if saoc else None
-    wind_dir = saoc.get("wind_dir_deg") if saoc else None
+    wind_dir = (
+        saoc.get("wind_direction_deg")
+        if saoc and saoc.get("wind_direction_deg") is not None
+        else (saoc.get("wind_dir_deg") if saoc else None)
+    )
     qnh = saoc.get("qnh_hpa") if saoc else None
     dewp = saoc.get("dewp_c") if saoc else None
 
@@ -150,10 +155,12 @@ async def build_ahora_response(client: Optional[httpx.AsyncClient] = None) -> st
                 tendency_str = f"Estable ({'+' if delta_p > 0 else ''}{delta_p:.1f} hPa/3h) ➡️" if abs(delta_p) >= 0.1 else "Estable ➡️"
 
     # Status of SAOC runway
-    cavok = saoc.get("cavok") if saoc else False
-    flight_rules = saoc.get("flight_rules") if saoc else "VFR"
-    wx_phenomena = saoc.get("weather_phenomena") or []
-    wx_str = ", ".join(wx_phenomena) if wx_phenomena else ("CAVOK · Despejado" if cavok else "Sin fenómenos significativos")
+    raw_metar_saoc = (saoc.get("raw_metar") or "").upper() if saoc else ""
+    sky_cond = saoc.get("sky_condition") if saoc else None
+    cavok = bool(saoc.get("cavok")) if (saoc and saoc.get("cavok") is not None) else (sky_cond == "clear" or "CAVOK" in raw_metar_saoc)
+    wx_phenomena = (saoc.get("wx_codes") if saoc and saoc.get("wx_codes") is not None else (saoc.get("weather_phenomena") if saoc else None)) or []
+    flight_rules = (saoc.get("flight_rules") if saoc and saoc.get("flight_rules") else ("IFR/MVFR" if any(c in raw_metar_saoc for c in ("FG", "+TSRA", "+RA", "OVC00", "BKN00")) else "VFR"))
+    wx_str = ", ".join(wx_phenomena) if wx_phenomena else ("CAVOK · Despejado" if cavok else (f"Cielo {sky_cond}" if sky_cond and sky_cond != "unknown" else "Sin fenómenos significativos"))
 
     wind_desc = f"{wind_kmh:.0f} km/h del {degrees_to_cardinal(wind_dir)}" if wind_kmh is not None else "En calma"
     if gust_kmh and wind_kmh and gust_kmh > wind_kmh:
@@ -232,42 +239,12 @@ async def build_noche_response(client: Optional[httpx.AsyncClient] = None) -> st
     # Fallback to first 8 items if window_items is empty (e.g. synthetic test fixtures)
     eval_items = window_items if window_items else hourly_list[:8]
 
-    min_temp = None
-    min_app = None
-    max_precip = 0.0
-    max_prob = 0.0
-    max_gust = 0.0
-
-    for it in eval_items:
-        models = it.get("models", {})
-        m_ifs = models.get("ecmwf_ifs025", {})
-        m_icon = models.get("icon_seamless", {})
-        m_gfs = models.get("gfs_seamless", {})
-
-        temps = [m.get("temp_c") for m in [m_ifs, m_icon, m_gfs] if m.get("temp_c") is not None]
-        if temps:
-            cur_t = min(temps)
-            min_temp = cur_t if min_temp is None else min(min_temp, cur_t)
-
-        apps = [m.get("apparent_temp_c") for m in [m_ifs, m_icon, m_gfs] if m.get("apparent_temp_c") is not None]
-        if apps:
-            cur_a = min(apps)
-            min_app = cur_a if min_app is None else min(min_app, cur_a)
-
-        precips = [m.get("precip_mm") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
-        if precips:
-            max_precip = max(max_precip, max(precips))
-
-        probs = [m.get("precip_prob_pct") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
-        if probs:
-            max_prob = max(max_prob, max(probs))
-
-        gusts = [m.get("wind_gust_kmh") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
-        if gusts:
-            max_gust = max(max_gust, max(gusts))
-
-    min_temp_val = min_temp if min_temp is not None else 15.0
-    min_app_val = min_app if min_app is not None else min_temp_val
+    win_stats = summarize_overnight_window(eval_items)
+    min_temp_val = win_stats["min_temp_c"]
+    min_app_val = win_stats["min_apparent_c"]
+    max_precip = win_stats["max_precip_mm"]
+    max_prob = win_stats["max_prob_pct"]
+    max_gust = win_stats["max_gust_kmh"]
 
     # Practical 1-line recommendation
     if max_precip >= 5.0 or max_gust >= 55.0:

@@ -9,6 +9,9 @@ from ..config import settings
 from ..database import save_metar_record, get_metar_history
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
+RECENT_WX_REGEX = re.compile(
+    r"\bRE(?:\s+)?(?:TS|SH|FZ|BL|DR)?(?:RA|DZ|SN|SG|IC|PL|GR|GS|UP|TS|VA|SS|DS)+\b"
+)
 WEATHER_CODES_REGEX = re.compile(
     r"\b(\+|-|VC)?(?:(TS|SH|FZ|BL|DR)(RA|DZ|SN|SG|IC|PL|GR|GS|UP)?|(RA|DZ|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PY|PO|SQ|FC|SS|DS))\b"
 )
@@ -72,17 +75,40 @@ def calculate_relative_humidity(temp_c: Optional[float], dewp_c: Optional[float]
         return None
 
 
-def extract_wx_codes(raw_metar: str, wx_string: Optional[str] = None) -> List[str]:
-    """Extracts significant weather phenomenon codes (e.g. TS, TSRA, GR, SQ, +RA)."""
-    codes = set()
-    if wx_string:
-        for part in wx_string.split():
-            clean = part.strip()
-            if clean:
-                codes.add(clean)
+def strip_recent_metar_weather(raw_text: Optional[str]) -> str:
+    """
+    Removes METAR 'RE' (Recent Weather) groups such as 'RETSRA', 'RERA', or 'RE TSRA'
+    so past weather that already ended is not treated as active precipitation/storms.
+    Also strips everything after 'RMK' (remarks) where historical/past weather notes appear.
+    """
+    if not raw_text:
+        return ""
+    cleaned = str(raw_text).upper()
+    if " RMK " in f" {cleaned} ":
+        cleaned = re.split(r"\bRMK\b", cleaned, maxsplit=1)[0]
+    cleaned = RECENT_WX_REGEX.sub(" ", cleaned)
+    return " ".join(cleaned.split())
 
-    if raw_metar:
-        matches = WEATHER_CODES_REGEX.findall(raw_metar)
+
+def extract_wx_codes(raw_metar: str, wx_string: Optional[str] = None) -> List[str]:
+    """Extracts active significant weather phenomenon codes (e.g. TS, TSRA, GR, SQ, +RA), excluding RE (recent) groups."""
+    codes = set()
+    cleaned_raw = strip_recent_metar_weather(raw_metar)
+
+    if wx_string:
+        cleaned_wx = strip_recent_metar_weather(wx_string)
+        for part in cleaned_wx.split():
+            clean = part.strip()
+            if not clean:
+                continue
+            # Upstream APIs (e.g. aviationweather.gov) sometimes put 'TSRA' in wxString from 'RE TSRA'.
+            # When raw_metar is present, verify the token exists outside RE/RMK groups.
+            if cleaned_raw and clean not in cleaned_raw:
+                continue
+            codes.add(clean)
+
+    if cleaned_raw:
+        matches = WEATHER_CODES_REGEX.findall(cleaned_raw)
         for m in matches:
             code = "".join(m).strip()
             if code:

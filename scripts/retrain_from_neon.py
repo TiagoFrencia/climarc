@@ -79,6 +79,10 @@ def extract_features_from_rows(rows: List[Dict[str, Any]]) -> pd.DataFrame:
             rh_est = 60.0
 
         qnh = float(r["actual_qnh_hpa"]) if r.get("actual_qnh_hpa") is not None else 1013.2
+        w_dir = float(r["actual_wind_dir_deg"]) if r.get("actual_wind_dir_deg") is not None else 0.0
+        rad = math.radians(w_dir)
+        wind_u = -pred_w * math.sin(rad) if r.get("actual_wind_dir_deg") is not None else 0.0
+        wind_v = -pred_w * math.cos(rad) if r.get("actual_wind_dir_deg") is not None else 0.0
 
         records.append({
             "hour_sin": math.sin(2.0 * math.pi * hour / 24.0),
@@ -90,8 +94,8 @@ def extract_features_from_rows(rows: List[Dict[str, Any]]) -> pd.DataFrame:
             "pred_pressure_msl": qnh,
             "pred_precip_mm": pred_p,
             "pred_wind_kmh": pred_w,
-            "wind_u": 0.0,
-            "wind_v": 0.0,
+            "wind_u": wind_u,
+            "wind_v": wind_v,
             "temp_trend_3h": trend_3h,
             "actual_temp_c": float(r["actual_temp_c"]),
             "actual_wind_kmh": float(r["actual_wind_kmh"] or 0.0),
@@ -128,6 +132,7 @@ def main():
                         s.predicted_precip_mm,
                         m.temp_c AS actual_temp_c,
                         m.wind_kmh AS actual_wind_kmh,
+                        m.wind_dir_deg AS actual_wind_dir_deg,
                         m.dewp_c AS actual_dewp_c,
                         m.qnh_hpa AS actual_qnh_hpa,
                         m.obs_time_utc
@@ -195,12 +200,17 @@ def main():
     wind_model.fit(X_train, y_train_wind)
 
     # Evaluate on unseen test set
-    test_pred_temp_bias = temp_model.predict(X_test)
-    test_pred_wind_bias = wind_model.predict(X_test)
+    test_pred_temp_bias = np.clip(temp_model.predict(X_test), -4.5, 4.5)
+    test_pred_wind_bias = np.clip(wind_model.predict(X_test), -18.0, 18.0)
 
     # Temperature metrics
     candidate_temp_mae = round(float(mean_absolute_error(test_df["actual_temp_c"], test_df["pred_temp_c"] + test_pred_temp_bias)), 2)
     candidate_temp_rmse = round(float(root_mean_squared_error(test_df["actual_temp_c"], test_df["pred_temp_c"] + test_pred_temp_bias)), 2)
+
+    # Wind metrics
+    corrected_wind = np.maximum(0.0, test_df["pred_wind_kmh"].values + test_pred_wind_bias)
+    candidate_wind_mae = round(float(mean_absolute_error(test_df["actual_wind_kmh"], corrected_wind)), 2)
+    candidate_wind_rmse = round(float(root_mean_squared_error(test_df["actual_wind_kmh"], corrected_wind)), 2)
 
     # Load current production metrics
     current_metrics = {}
@@ -213,20 +223,30 @@ def main():
 
     current_mae = current_metrics.get("temperature", {}).get("mae_after", current_metrics.get("mae_after", 1.14))
     current_rmse = current_metrics.get("temperature", {}).get("rmse_after", current_metrics.get("rmse_after", 1.57))
+    current_wind_mae = current_metrics.get("wind", {}).get("mae_after", 4.53)
+    current_wind_rmse = current_metrics.get("wind", {}).get("rmse_after", 6.26)
 
     improvement_pct = ((current_mae - candidate_temp_mae) / current_mae) * 100.0 if current_mae > 0 else 0.0
+    wind_improvement_pct = ((current_wind_mae - candidate_wind_mae) / current_wind_mae) * 100.0 if current_wind_mae > 0 else 0.0
 
     print(f"[Retrain ML] Evaluación Test:")
-    print(f"  Vigente v1  -> MAE: {current_mae} °C | RMSE: {current_rmse}")
-    print(f"  Candidato v2 -> MAE: {candidate_temp_mae} °C | RMSE: {candidate_temp_rmse}")
-    print(f"  Mejora MAE: {improvement_pct:.2f}% (requerido >= {MIN_IMPROVEMENT_PCT}%)")
+    print(f"  Temp Vigente   -> MAE: {current_mae} °C | RMSE: {current_rmse}")
+    print(f"  Temp Candidato -> MAE: {candidate_temp_mae} °C | RMSE: {candidate_temp_rmse} ({improvement_pct:.2f}%)")
+    print(f"  Viento Vigente -> MAE: {current_wind_mae} km/h | RMSE: {current_wind_rmse}")
+    print(f"  Viento Cand.   -> MAE: {candidate_wind_mae} km/h | RMSE: {candidate_wind_rmse} ({wind_improvement_pct:.2f}%)")
 
-    # Strict validation: >= 2% MAE improvement and RMSE not degraded
-    if improvement_pct >= MIN_IMPROVEMENT_PCT and candidate_temp_rmse <= current_rmse:
-        print("[Retrain ML] ¡Mejora validada! Sobrescribiendo modelos vigentes...")
+    temp_ok = improvement_pct >= MIN_IMPROVEMENT_PCT and candidate_temp_rmse <= current_rmse
+    wind_ok = wind_improvement_pct >= MIN_IMPROVEMENT_PCT and candidate_wind_rmse <= current_wind_rmse
+
+    # Strict validation: overwrite only models that genuinely improve >= 2% MAE without degrading RMSE
+    if temp_ok or wind_ok:
         os.makedirs(MODELS_DIR, exist_ok=True)
-        joblib.dump(temp_model, TEMP_MODEL_PATH)
-        joblib.dump(wind_model, WIND_MODEL_PATH)
+        if temp_ok:
+            print("[Retrain ML] ¡Mejora de temperatura validada! Actualizando modelo de temperatura...")
+            joblib.dump(temp_model, TEMP_MODEL_PATH)
+        if wind_ok:
+            print("[Retrain ML] ¡Mejora de viento validada! Actualizando modelo de viento...")
+            joblib.dump(wind_model, WIND_MODEL_PATH)
 
         new_metrics = {
             "model_version": "lightgbm_v2_monthly_retrained",
@@ -238,20 +258,26 @@ def main():
             "test_samples": len(test_df),
             "valid_utc_hours": list(range(24)),
             "feature_names": FEATURE_NAMES,
-            "temp_improved": True,
-            "wind_improved": True,
-            "mae_before": current_mae,
-            "mae_after": candidate_temp_mae,
-            "rmse_before": current_rmse,
-            "rmse_after": candidate_temp_rmse,
+            "temp_improved": bool(temp_ok or current_metrics.get("temp_improved", True)),
+            "wind_improved": bool(wind_ok or current_metrics.get("wind_improved", True)),
+            "mae_before": current_mae if temp_ok else current_metrics.get("mae_before", current_mae),
+            "mae_after": candidate_temp_mae if temp_ok else current_mae,
+            "rmse_before": current_rmse if temp_ok else current_metrics.get("rmse_before", current_rmse),
+            "rmse_after": candidate_temp_rmse if temp_ok else current_rmse,
             "temperature": {
                 "mae_before": current_mae,
                 "mae_after": candidate_temp_mae,
                 "rmse_before": current_rmse,
                 "rmse_after": candidate_temp_rmse,
                 "improvement_pct": round(improvement_pct, 1),
-            },
-            "wind": current_metrics.get("wind", {}),
+            } if temp_ok else current_metrics.get("temperature", {}),
+            "wind": {
+                "mae_before": current_wind_mae,
+                "mae_after": candidate_wind_mae,
+                "rmse_before": current_wind_rmse,
+                "rmse_after": candidate_wind_rmse,
+                "improvement_pct": round(wind_improvement_pct, 1),
+            } if wind_ok else current_metrics.get("wind", {}),
             "model_files": {
                 "temperature_model": "riocuarto_temp_bias.joblib",
                 "wind_model": "riocuarto_wind_bias.joblib",
@@ -261,7 +287,7 @@ def main():
         with open(METRICS_PATH, "w", encoding="utf-8") as f:
             json.dump(new_metrics, f, indent=2)
 
-        print(f"[Retrain ML] ¡Éxito! Modelos actualizados a v2 (mejora {improvement_pct:.1f}%).")
+        print("[Retrain ML] ¡Éxito! Modelos actualizados selectivamente.")
     else:
         print(f"[Retrain ML] Candidato v2 no superó el umbral de mejora (+{MIN_IMPROVEMENT_PCT}% MAE sin degradar RMSE). Manteniendo modelo base v1.")
 

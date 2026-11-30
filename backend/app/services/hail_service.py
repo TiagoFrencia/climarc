@@ -42,23 +42,28 @@ CORDOBA_TZ = timezone(timedelta(hours=-3))
 
 # RealEarth Endpoints
 REALEARTH_TIMES_URL = "https://realearth.ssec.wisc.edu/api/times?products=G19-ABI-FD-BAND13"
-REALEARTH_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/G19-ABI-FD-BAND13/6/20/38.png?time={time}"
+REALEARTH_TILE_TEMPLATE = "https://realearth.ssec.wisc.edu/tiles/G19-ABI-FD-BAND13/6/{tx}/{ty}.png?time={time}"
 
 # Calibrated Thresholds from RealEarth Legend (Gray = 88 - 1.51 * T_c)
 PIXEL_THRESHOLD_SEVERE = 179   # -60 °C
 PIXEL_THRESHOLD_EXTREME = 195  # -70 °C
 
-# Tile coordinates for Río Cuarto and ~60 km perimeter at z=6 (tile 20, 38)
-# Center of Río Cuarto: px_x = 143, px_y = 63
-SECTOR_X_MIN = 110
-SECTOR_X_MAX = 155
-SECTOR_Y_MIN = 55
-SECTOR_Y_MAX = 95
-
-# In-memory cache for satellite scan to avoid redundant downloads
-_SATELLITE_SCAN_CACHE: Optional[Dict[str, Any]] = None
-_SATELLITE_SCAN_CACHE_TIME: float = 0.0
+# In-memory cache for satellite scan keyed by tile/pixel sector
+_SATELLITE_SCAN_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _SATELLITE_SCAN_TTL: float = 600.0  # 10 minutes cache
+
+
+def _latlon_to_tile_pixel_z6(lat: float, lon: float) -> Tuple[int, int, int, int]:
+    """Converts (lat, lon) to Web Mercator z=6 tile (tx, ty) and pixel (px, py) within 256x256 tile."""
+    n = 64.0  # 2^6
+    x_frac = ((lon + 180.0) / 360.0) * n
+    lat_rad = math.radians(max(-85.0, min(85.0, lat)))
+    y_frac = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
+    tx = int(math.floor(x_frac))
+    ty = int(math.floor(y_frac))
+    px = max(0, min(255, int((x_frac - tx) * 256.0)))
+    py = max(0, min(255, int((y_frac - ty) * 256.0)))
+    return tx, ty, px, py
 
 
 def calculate_wind_shear_0_6km(
@@ -271,18 +276,23 @@ def score_to_level(probability_pct: float) -> str:
         return "sin_riesgo"
 
 
-async def scan_goes19_band13(client: Optional[httpx.AsyncClient] = None) -> Dict[str, Any]:
+async def scan_goes19_band13(
+    client: Optional[httpx.AsyncClient] = None,
+    lat: float = -33.1232,
+    lon: float = -64.3493,
+) -> Dict[str, Any]:
     """
     Stage 2 Satellite Scanner:
-    Downloads the latest G19-ABI-FD-BAND13 grayscale calibrated tile for Río Cuarto (z=6, x=20, y=38).
-    Extracts sector pixels covering Río Cuarto and ~60 km W, SW, S.
+    Downloads the latest G19-ABI-FD-BAND13 grayscale calibrated tile for the target coordinates (z=6).
+    Extracts sector pixels covering the target and ~60 km W, SW, S.
     Returns detected cloud top temperatures and core presence.
     """
-    global _SATELLITE_SCAN_CACHE, _SATELLITE_SCAN_CACHE_TIME
-
+    tx, ty, px, py = _latlon_to_tile_pixel_z6(lat, lon)
+    cache_key = f"{tx}:{ty}:{px}:{py}"
     now_ts = time.time()
-    if _SATELLITE_SCAN_CACHE is not None and (now_ts - _SATELLITE_SCAN_CACHE_TIME) < _SATELLITE_SCAN_TTL:
-        return _SATELLITE_SCAN_CACHE
+    cached_entry = _SATELLITE_SCAN_CACHE.get(cache_key)
+    if cached_entry is not None and (now_ts - cached_entry[0]) < _SATELLITE_SCAN_TTL:
+        return cached_entry[1]
 
     close_client = False
     if client is None:
@@ -313,7 +323,7 @@ async def scan_goes19_band13(client: Optional[httpx.AsyncClient] = None) -> Dict
             return result
 
         latest_time = t_list[-1]
-        tile_url = REALEARTH_TILE_TEMPLATE.format(time=latest_time)
+        tile_url = REALEARTH_TILE_TEMPLATE.format(tx=tx, ty=ty, time=latest_time)
 
         # 2. Download tile
         r_tile = await client.get(tile_url, headers={"User-Agent": settings.USER_AGENT})
@@ -327,9 +337,13 @@ async def scan_goes19_band13(client: Optional[httpx.AsyncClient] = None) -> Dict
         if arr.shape[0] < 256 or arr.shape[1] < 256:
             return result
 
-        # Extract sector ~60 km W, SW, S of Río Cuarto
-        sector = arr[SECTOR_Y_MIN:SECTOR_Y_MAX, SECTOR_X_MIN:SECTOR_X_MAX]
-        sector_size = sector.size
+        # Extract sector ~60 km W, SW, S of target coordinate
+        x_min = max(0, px - 33)
+        x_max = min(256, px + 12)
+        y_min = max(0, py - 8)
+        y_max = min(256, py + 32)
+        sector = arr[y_min:y_max, x_min:x_max]
+        sector_size = max(1, sector.size)
 
         severe_pixels = int(np.sum(sector >= PIXEL_THRESHOLD_SEVERE))
         extreme_pixels = int(np.sum(sector >= PIXEL_THRESHOLD_EXTREME))
@@ -339,8 +353,12 @@ async def scan_goes19_band13(client: Optional[httpx.AsyncClient] = None) -> Dict
         max_px = int(np.max(sector))
         min_temp_c = round((88.0 - max_px) / 1.51, 1)
 
-        # Center brightness temp for clear-sky physical check (3x3 px block centered on Río Cuarto: x=143, y=63)
-        center_block = arr[62:65, 142:145]
+        # Center brightness temp for clear-sky physical check (3x3 px block centered on target)
+        cx_min = max(0, px - 1)
+        cx_max = min(256, px + 2)
+        cy_min = max(0, py - 1)
+        cy_max = min(256, py + 2)
+        center_block = arr[cy_min:cy_max, cx_min:cx_max]
         mean_center_px = float(np.mean(center_block))
         center_brightness_temp_c = round((88.0 - mean_center_px) / 1.51, 1)
 
@@ -360,8 +378,7 @@ async def scan_goes19_band13(client: Optional[httpx.AsyncClient] = None) -> Dict
             "timestamp_str": latest_time,
         }
 
-        _SATELLITE_SCAN_CACHE = result
-        _SATELLITE_SCAN_CACHE_TIME = now_ts
+        _SATELLITE_SCAN_CACHE[cache_key] = (now_ts, result)
         return result
 
     except Exception as exc:
@@ -387,6 +404,8 @@ async def evaluate_hail_risk(
     metar_map: Dict[str, Dict[str, Any]],
     client: Optional[httpx.AsyncClient] = None,
     city_key: str = "rio_cuarto",
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Unified 2-Stage Calibrated Hail Probability Engine:
@@ -592,21 +611,13 @@ async def evaluate_hail_risk(
             "raw_metar": obs.get("raw_metar", ""),
         }
 
-    # Step 3: Stage 2 GOES-19 Band 13 Satellite Scanner (calibrated for Río Cuarto sector)
-    if city_key == "rio_cuarto":
+    # Step 3: Stage 2 GOES-19 Band 13 Satellite Scanner (dynamic tile for Río Cuarto, Córdoba & GPS)
+    scan_lat = lat if lat is not None else (-31.4201 if city_key == "cordoba" else -33.1232)
+    scan_lon = lon if lon is not None else (-64.1888 if city_key == "cordoba" else -64.3493)
+    if lat is None and lon is None and city_key == "rio_cuarto":
         sat_scan = await scan_goes19_band13(client=client)
     else:
-        sat_scan = {
-            "available": False,
-            "severe_core_detected": False,
-            "extreme_core_detected": False,
-            "severe_pixels_count": 0,
-            "extreme_pixels_count": 0,
-            "severe_pixels_pct": 0.0,
-            "min_brightness_temp_c": None,
-            "center_brightness_temp_c": None,
-            "timestamp_str": None,
-        }
+        sat_scan = await scan_goes19_band13(client=client, lat=scan_lat, lon=scan_lon)
     goes_severe_core = sat_scan.get("severe_core_detected", False)
     goes_extreme_core = sat_scan.get("extreme_core_detected", False)
 

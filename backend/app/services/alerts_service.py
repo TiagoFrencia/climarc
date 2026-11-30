@@ -17,13 +17,15 @@ from .telegram_service import (
     send_telegram_alert,
     CORDOBA_TZ,
 )
-from .metar_service import fetch_metar_observations
+from .metar_service import fetch_metar_observations, strip_recent_metar_weather
 from .open_meteo_service import fetch_open_meteo_forecast
 from .wrf_reader_service import read_wrf_forecast
 from .smn_alerts_service import fetch_smn_alerts
 from .sentinel_service import detect_approaching_front
 from .hail_service import evaluate_hail_risk
 from .route_service import get_route_weather
+from .local_alerts_detector import slice_upcoming_hours
+from .ensemble_engine import summarize_overnight_window
 
 logger = logging.getLogger(__name__)
 
@@ -153,72 +155,75 @@ def evaluate_alert_conditions(
             "details": sentinel_front.get("details", {}),
         })
 
-    # 1. METAR active phenomena
+    # 1. METAR active phenomena (only when fresh <= 60 min or age unknown in tests)
     if metar_obs:
-        raw_ob = metar_obs.get("raw_metar", "").upper()
-        wx_codes = [c.upper() for c in metar_obs.get("wx_codes", [])]
+        age_m = metar_obs.get("age_minutes")
+        is_metar_fresh = age_m is None or age_m <= 60.0
+        raw_ob = strip_recent_metar_weather(metar_obs.get("raw_metar", ""))
+        wx_codes = [strip_recent_metar_weather(str(c)) for c in metar_obs.get("wx_codes", []) if strip_recent_metar_weather(str(c))]
         icao = metar_obs.get("icao", "SAOC")
         temp_c = metar_obs.get("temp_c")
 
-        # Hail (GR)
-        if "GR" in wx_codes or " GR " in f" {raw_ob} ":
-            alerts.append({
-                "priority": 1,
-                "level": "naranja",
-                "type": "granizo",
-                "alert_key": "metar:granizo",
-                "title": "Alerta por caída de granizo en aeródromo",
-                "description": f"Granizo activo reportado en la estación oficial de {icao} ({raw_ob}).",
-                "source": "ClimaRC-METAR",
-                "details": {"temp_c": temp_c, "raw_metar": raw_ob},
-            })
+        if is_metar_fresh:
+            # Hail (GR)
+            if "GR" in wx_codes or " GR " in f" {raw_ob} ":
+                alerts.append({
+                    "priority": 1,
+                    "level": "naranja",
+                    "type": "granizo",
+                    "alert_key": "metar:granizo",
+                    "title": "Alerta por caída de granizo en aeródromo",
+                    "description": f"Granizo activo reportado en la estación oficial de {icao} ({metar_obs.get('raw_metar', '')}).",
+                    "source": "ClimaRC-METAR",
+                    "details": {"temp_c": temp_c, "raw_metar": metar_obs.get("raw_metar", "")},
+                })
 
-        # Squall (SQ) or Tornado/Funnel Cloud (FC)
-        if "SQ" in wx_codes or "FC" in wx_codes or " SQ " in f" {raw_ob} " or " FC " in f" {raw_ob} ":
-            alerts.append({
-                "priority": 1,
-                "level": "rojo",
-                "type": "viento_extremo",
-                "alert_key": "metar:viento_extremo",
-                "title": "Alerta máxima por fenómeno violento / turbonada",
-                "description": f"Condición meteorológica extrema reportada en pista ({raw_ob}).",
-                "source": "ClimaRC-METAR",
-                "details": {"temp_c": temp_c, "raw_metar": raw_ob},
-            })
+            # Squall (SQ) or Tornado/Funnel Cloud (FC)
+            if "SQ" in wx_codes or "FC" in wx_codes or " SQ " in f" {raw_ob} " or " FC " in f" {raw_ob} ":
+                alerts.append({
+                    "priority": 1,
+                    "level": "rojo",
+                    "type": "viento_extremo",
+                    "alert_key": "metar:viento_extremo",
+                    "title": "Alerta máxima por fenómeno violento / turbonada",
+                    "description": f"Condición meteorológica extrema reportada en pista ({metar_obs.get('raw_metar', '')}).",
+                    "source": "ClimaRC-METAR",
+                    "details": {"temp_c": temp_c, "raw_metar": metar_obs.get("raw_metar", "")},
+                })
 
-        # Active Thunderstorm (TS / TSRA / VCTS)
-        wx_str_raw = str(metar_obs.get("wx_string") or "").upper()
-        has_ts = (
-            any("TS" in c for c in wx_codes)
-            or "TS" in wx_str_raw
-            or " TS" in raw_ob
-            or "TS " in raw_ob
-            or "TSRA" in raw_ob
-            or "VCTS" in raw_ob
-        )
-        if has_ts:
-            is_heavy = "+TSRA" in wx_codes or "+RA" in wx_codes or "+TS" in raw_ob or "+TS" in wx_str_raw
-            alerts.append({
-                "priority": 1,
-                "level": "naranja" if is_heavy else "amarillo",
-                "type": "tormenta",
-                "alert_key": "metar:tormenta",
-                "title": "Tormenta eléctrica activa en aeródromo",
-                "description": f"Actividad eléctrica observada en la estación {icao} ({raw_ob}).",
-                "source": "ClimaRC-METAR",
-                "details": {"temp_c": temp_c, "raw_metar": raw_ob},
-            })
-        elif "+RA" in wx_codes or "+RA" in raw_ob:
-            alerts.append({
-                "priority": 1,
-                "level": "amarillo",
-                "type": "lluvia_fuerte",
-                "alert_key": "metar:lluvia_fuerte",
-                "title": "Aviso de precipitación fuerte activa",
-                "description": f"Lluvia intensa reportada en la estación {icao} ({raw_ob}).",
-                "source": "ClimaRC-METAR",
-                "details": {"temp_c": temp_c, "raw_metar": raw_ob},
-            })
+            # Active Thunderstorm (TS / TSRA / VCTS)
+            wx_str_raw = strip_recent_metar_weather(metar_obs.get("wx_string") or "")
+            has_ts = (
+                any("TS" in c for c in wx_codes)
+                or "TS" in wx_str_raw
+                or " TS" in raw_ob
+                or "TS " in raw_ob
+                or "TSRA" in raw_ob
+                or "VCTS" in raw_ob
+            )
+            if has_ts:
+                is_heavy = "+TSRA" in wx_codes or "+RA" in wx_codes or "+TS" in raw_ob or "+TS" in wx_str_raw
+                alerts.append({
+                    "priority": 1,
+                    "level": "naranja" if is_heavy else "amarillo",
+                    "type": "tormenta",
+                    "alert_key": "metar:tormenta",
+                    "title": "Tormenta eléctrica activa en aeródromo",
+                    "description": f"Actividad eléctrica observada en la estación {icao} ({metar_obs.get('raw_metar', '')}).",
+                    "source": "ClimaRC-METAR",
+                    "details": {"temp_c": temp_c, "raw_metar": metar_obs.get("raw_metar", "")},
+                })
+            elif "+RA" in wx_codes or "+RA" in raw_ob:
+                alerts.append({
+                    "priority": 1,
+                    "level": "amarillo",
+                    "type": "lluvia_fuerte",
+                    "alert_key": "metar:lluvia_fuerte",
+                    "title": "Aviso de precipitación fuerte activa",
+                    "description": f"Lluvia intensa reportada en la estación {icao} ({metar_obs.get('raw_metar', '')}).",
+                    "source": "ClimaRC-METAR",
+                    "details": {"temp_c": temp_c, "raw_metar": metar_obs.get("raw_metar", "")},
+                })
 
     # 2. Rapid barometric pressure drop (>= 3 hPa in 3h)
     if metar_history and len(metar_history) >= 2:
@@ -288,22 +293,27 @@ def evaluate_alert_conditions(
                     "details": {"smn_level": lvl, "is_acp": is_acp},
                 })
 
+    # Slice strictly upcoming hours from current UTC hour
+    om_next2 = slice_upcoming_hours(open_meteo_hourly, 2)
+    om_next3 = slice_upcoming_hours(open_meteo_hourly, 3)
+    om_next4 = slice_upcoming_hours(open_meteo_hourly, 4)
+    wrf_hourly_raw = wrf_city_data.get("hourly", []) if wrf_city_data else []
+    wrf_next2 = slice_upcoming_hours(wrf_hourly_raw, 2)
+    wrf_next3 = slice_upcoming_hours(wrf_hourly_raw, 3)
+
     # 4. Extreme forecast gusts (>= 70 km/h) in next 3 hours
     max_forecast_gust = 0.0
-    if open_meteo_hourly:
-        for hour_item in open_meteo_hourly[:3]:
-            models = hour_item.get("models", {})
-            for m_key, m_data in models.items():
-                gust = m_data.get("wind_gust_kmh")
-                if gust is not None and gust > max_forecast_gust:
-                    max_forecast_gust = gust
+    for hour_item in om_next3:
+        models = hour_item.get("models", {})
+        for m_key, m_data in models.items():
+            gust = m_data.get("wind_gust_kmh")
+            if gust is not None and gust > max_forecast_gust:
+                max_forecast_gust = gust
 
-    if wrf_city_data:
-        wrf_hourly = wrf_city_data.get("hourly", [])
-        for wrf_item in wrf_hourly[:3]:
-            w_near = wrf_item.get("wind_nearby_max_kmh")
-            if w_near is not None and w_near > max_forecast_gust:
-                max_forecast_gust = w_near
+    for wrf_item in wrf_next3:
+        w_near = wrf_item.get("wind_nearby_max_kmh")
+        if w_near is not None and w_near > max_forecast_gust:
+            max_forecast_gust = w_near
 
     if max_forecast_gust >= 70.0:
         alerts.append({
@@ -319,12 +329,10 @@ def evaluate_alert_conditions(
 
     # 5. Severe WRF 3x3 core (>= 15 mm/h) in next 3 hours
     max_wrf_precip_nearby = 0.0
-    if wrf_city_data:
-        wrf_hourly = wrf_city_data.get("hourly", [])
-        for wrf_item in wrf_hourly[:3]:
-            p_near = wrf_item.get("precip_nearby_max_mm")
-            if p_near is not None and p_near > max_wrf_precip_nearby:
-                max_wrf_precip_nearby = p_near
+    for wrf_item in wrf_next3:
+        p_near = wrf_item.get("precip_nearby_max_mm")
+        if p_near is not None and p_near > max_wrf_precip_nearby:
+            max_wrf_precip_nearby = p_near
 
     if max_wrf_precip_nearby >= 15.0:
         alerts.append({
@@ -391,23 +399,20 @@ def evaluate_alert_conditions(
     max_rain_mm_2h = 0.0
     max_wrf_nearby_2h = 0.0
 
-    if open_meteo_hourly:
-        for hour_item in open_meteo_hourly[:2]:
-            models = hour_item.get("models", {})
-            for m_key, m_data in models.items():
-                p_prob = m_data.get("precip_prob_pct")
-                if p_prob is not None and p_prob > max_rain_prob_2h:
-                    max_rain_prob_2h = p_prob
-                p_mm = m_data.get("precip_mm")
-                if p_mm is not None and p_mm > max_rain_mm_2h:
-                    max_rain_mm_2h = p_mm
+    for hour_item in om_next2:
+        models = hour_item.get("models", {})
+        for m_key, m_data in models.items():
+            p_prob = m_data.get("precip_prob_pct")
+            if p_prob is not None and p_prob > max_rain_prob_2h:
+                max_rain_prob_2h = p_prob
+            p_mm = m_data.get("precip_mm")
+            if p_mm is not None and p_mm > max_rain_mm_2h:
+                max_rain_mm_2h = p_mm
 
-    if wrf_city_data:
-        wrf_hourly = wrf_city_data.get("hourly", [])
-        for wrf_item in wrf_hourly[:2]:
-            p_near = wrf_item.get("precip_nearby_max_mm")
-            if p_near is not None and p_near > max_wrf_nearby_2h:
-                max_wrf_nearby_2h = p_near
+    for wrf_item in wrf_next2:
+        p_near = wrf_item.get("precip_nearby_max_mm")
+        if p_near is not None and p_near > max_wrf_nearby_2h:
+            max_wrf_nearby_2h = p_near
 
     if (
         max_rain_prob_2h >= rain_prob_thresh
@@ -450,26 +455,25 @@ def evaluate_alert_conditions(
     current_temp = None
     if metar_obs and metar_obs.get("temp_c") is not None:
         current_temp = float(metar_obs["temp_c"])
-    elif open_meteo_hourly and len(open_meteo_hourly) > 0:
-        models0 = open_meteo_hourly[0].get("models", {})
+    elif om_next4:
+        models0 = om_next4[0].get("models", {})
         t_vals = [m["temperature_c"] for m in models0.values() if m.get("temperature_c") is not None]
         if t_vals:
             current_temp = sum(t_vals) / len(t_vals)
 
     min_temp_next3h = None
     min_apparent_next3h = None
-    if open_meteo_hourly:
-        for hour_item in open_meteo_hourly[:4]:
-            models = hour_item.get("models", {})
-            for m_key, m_data in models.items():
-                t = m_data.get("temperature_c")
-                if t is not None:
-                    if min_temp_next3h is None or t < min_temp_next3h:
-                        min_temp_next3h = t
-                app_t = m_data.get("apparent_temperature_c")
-                if app_t is not None:
-                    if min_apparent_next3h is None or app_t < min_apparent_next3h:
-                        min_apparent_next3h = app_t
+    for hour_item in om_next4:
+        models = hour_item.get("models", {})
+        for m_key, m_data in models.items():
+            t = m_data.get("temperature_c")
+            if t is not None:
+                if min_temp_next3h is None or t < min_temp_next3h:
+                    min_temp_next3h = t
+            app_t = m_data.get("apparent_temperature_c")
+            if app_t is not None:
+                if min_apparent_next3h is None or app_t < min_apparent_next3h:
+                    min_apparent_next3h = app_t
 
     if current_temp is not None and min_temp_next3h is not None:
         drop = current_temp - min_temp_next3h
@@ -501,19 +505,18 @@ def evaluate_alert_conditions(
     max_cape_3h = 0.0
     max_rain_3h = 0.0
     max_prob_3h = 0.0
-    if open_meteo_hourly:
-        for hour_item in open_meteo_hourly[:3]:
-            models = hour_item.get("models", {})
-            for m_key, m_data in models.items():
-                c = m_data.get("cape_jkg")
-                if c is not None and c > max_cape_3h:
-                    max_cape_3h = c
-                p = m_data.get("precip_mm")
-                if p is not None and p > max_rain_3h:
-                    max_rain_3h = p
-                prob = m_data.get("precip_prob_pct")
-                if prob is not None and prob > max_prob_3h:
-                    max_prob_3h = prob
+    for hour_item in om_next3:
+        models = hour_item.get("models", {})
+        for m_key, m_data in models.items():
+            c = m_data.get("cape_jkg")
+            if c is not None and c > max_cape_3h:
+                max_cape_3h = c
+            p = m_data.get("precip_mm")
+            if p is not None and p > max_rain_3h:
+                max_rain_3h = p
+            prob = m_data.get("precip_prob_pct")
+            if prob is not None and prob > max_prob_3h:
+                max_prob_3h = prob
 
     if max_cape_3h >= cape_thresh and (max_rain_3h >= 1.0 or max_prob_3h >= 40.0):
         # Only add if not already covered by extreme WRF core >= 15
@@ -890,42 +893,12 @@ async def generate_daily_briefing_html(
 
     eval_items = window_items if window_items else hourly_list[:8]
 
-    min_temp = None
-    min_app = None
-    max_precip = 0.0
-    max_prob = 0.0
-    max_gust = 0.0
-
-    for it in eval_items:
-        models = it.get("models", {})
-        m_ifs = models.get("ecmwf_ifs025", {})
-        m_icon = models.get("icon_seamless", {})
-        m_gfs = models.get("gfs_seamless", {})
-
-        temps = [m.get("temp_c") for m in [m_ifs, m_icon, m_gfs] if m.get("temp_c") is not None]
-        if temps:
-            cur_t = min(temps)
-            min_temp = cur_t if min_temp is None else min(min_temp, cur_t)
-
-        apps = [m.get("apparent_temp_c") for m in [m_ifs, m_icon, m_gfs] if m.get("apparent_temp_c") is not None]
-        if apps:
-            cur_a = min(apps)
-            min_app = cur_a if min_app is None else min(min_app, cur_a)
-
-        precips = [m.get("precip_mm") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
-        if precips:
-            max_precip = max(max_precip, max(precips))
-
-        probs = [m.get("precip_prob_pct") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
-        if probs:
-            max_prob = max(max_prob, max(probs))
-
-        gusts = [m.get("wind_gust_kmh") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
-        if gusts:
-            max_gust = max(max_gust, max(gusts))
-
-    min_temp_val = min_temp if min_temp is not None else 15.0
-    min_app_val = min_app if min_app is not None else min_temp_val
+    win_stats = summarize_overnight_window(eval_items)
+    min_temp_val = win_stats["min_temp_c"]
+    min_app_val = win_stats["min_apparent_c"]
+    max_precip = win_stats["max_precip_mm"]
+    max_prob = win_stats["max_prob_pct"]
+    max_gust = win_stats["max_gust_kmh"]
 
     # Pressure tendency
     qnh = saoc.get("qnh_hpa") if saoc else None

@@ -63,7 +63,7 @@ export const HourlyStrip: React.FC<HourlyStripProps> = ({ hourly }) => {
           {displayHours.map((step, idx) => {
             const isDay = isDaylightInArgentina(step.timestamp_utc);
             const hourStr = idx === 0 ? 'Ahora' : formatLocalHour(step.timestamp_utc);
-            const hasRain = step.precip_prob_pct >= 20 || step.precip_mm > 0;
+            const hasRain = step.precip_prob_pct >= 35 || step.precip_mm >= 0.1;
 
             // Check WRF 3x3 convective neighborhood warning:
             const nearbyRain = step.wrf_nearby_precip_max_mm;

@@ -6,7 +6,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from ..database import save_forecast_snapshots
 from .ml_corrector import ml_corrector
-from .metar_service import calculate_qnh_trend, parse_sky_condition
+from .metar_service import calculate_qnh_trend, parse_sky_condition, strip_recent_metar_weather
 
 CORDOBA_TZ = timezone(timedelta(hours=-3))
 
@@ -64,20 +64,24 @@ def parse_metar_phenomenon(metar_data: Optional[Dict[str, Any]]) -> Tuple[Option
         return None, None, False
 
     tokens = set()
+    raw = strip_recent_metar_weather(metar_data.get("raw_metar"))
+
     wx_str = metar_data.get("wx_string")
     if wx_str:
-        for p in str(wx_str).split():
+        cleaned_wx = strip_recent_metar_weather(wx_str)
+        for p in cleaned_wx.split():
             clean = p.strip().upper()
-            if clean:
+            if clean and (not raw or clean in raw):
                 tokens.add(clean)
 
     for c in metar_data.get("wx_codes", []) or []:
         if c:
-            clean = str(c).strip().upper()
-            if clean:
-                tokens.add(clean)
+            cleaned_c = strip_recent_metar_weather(str(c))
+            for part in cleaned_c.split():
+                clean = part.strip().upper()
+                if clean and (not raw or clean in raw):
+                    tokens.add(clean)
 
-    raw = (metar_data.get("raw_metar") or "").upper()
     found = re.findall(
         r"\b(\+|-|VC)?(?:(TS|SH|FZ|BL|DR)(RA|DZ|SN|SG|IC|PL|GR|GS|UP)?|(RA|DZ|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PY|PO|SQ|FC|SS|DS))\b",
         raw,
@@ -251,6 +255,7 @@ def get_adaptive_weights_state(
             "min_samples_required": 48,
             "samples_accumulated": samples_acc,
             "current_weights": dict(STATIC_BASE_WEIGHTS["with_wrf"]),
+            "wind_weights": dict(STATIC_BASE_WEIGHTS["with_wrf"]),
             "reason": f"Solo {len(qualified_models)}/3 modelos con >= 48 muestras reales auditadas.",
         }
         _ADAPTIVE_WEIGHTS_CACHE[cache_key] = state
@@ -258,6 +263,7 @@ def get_adaptive_weights_state(
         return state
 
     raw_scores = {}
+    raw_wind_scores = {}
     for m in candidate_models:
         mae = lb_map.get(m, {}).get("mae_temperature_c")
         if mae is not None:
@@ -265,13 +271,21 @@ def get_adaptive_weights_state(
         else:
             raw_scores[m] = 1.0 / ((1.5 + 0.35) ** 2)
 
+        w_mae = lb_map.get(m, {}).get("mae_wind_kmh")
+        if w_mae is not None:
+            raw_wind_scores[m] = 1.0 / ((float(w_mae) + 1.5) ** 2)
+        else:
+            raw_wind_scores[m] = 1.0 / ((5.5 + 1.5) ** 2)
+
     clamped_weights = clamp_and_renormalize_weights(raw_scores, min_w=0.08, max_w=0.45)
+    clamped_wind_weights = clamp_and_renormalize_weights(raw_wind_scores, min_w=0.08, max_w=0.45)
 
     state = {
         "adaptive_weights_active": True,
         "min_samples_required": 48,
         "samples_accumulated": samples_acc,
         "current_weights": clamped_weights,
+        "wind_weights": clamped_wind_weights,
         "reason": f"{len(qualified_models)} modelos calificados con >= 48 muestras.",
     }
     _ADAPTIVE_WEIGHTS_CACHE[cache_key] = state
@@ -383,6 +397,9 @@ def generate_ensemble_forecast(
 
         raw_temps_series.append(_weighted_mean(t_dict, w_dict))
 
+    ad_wind_weights = adaptive_state.get("wind_weights", ad_weights)
+    effective_weights_snapshot: Dict[str, float] = {}
+
     for step_idx, om_item in enumerate(candidate_om_hourly):
         t_utc = om_item["timestamp_utc"]
         trend_3h = round(raw_temps_series[step_idx] - raw_temps_series[step_idx - 3], 2) if step_idx >= 3 else 0.0
@@ -394,61 +411,57 @@ def generate_ensemble_forecast(
         m_aifs = models_om.get("ecmwf_aifs025", {})
         wrf_item = wrf_map.get(t_utc)
 
-        # Decide weights (Adaptive weights if active, otherwise static base weights)
+        # Decide physics prior weights (used for precipitation & fallback)
         use_wrf = wrf_available and (wrf_item is not None)
-        if is_adaptive and ad_weights:
-            if aifs_active and m_aifs.get("temperature_c") is not None and "ecmwf_aifs025" in ad_weights:
-                if use_wrf:
-                    w_dict = {
-                        "wrf": ad_weights.get("wrf_smn", 0.30),
-                        "ecmwf": ad_weights.get("ecmwf_ifs025", 0.28),
-                        "aifs": ad_weights.get("ecmwf_aifs025", 0.15),
-                        "icon": ad_weights.get("icon_seamless", 0.14),
-                        "gfs": ad_weights.get("gfs_seamless", 0.13),
-                    }
-                    models_active_set.add("wrf_smn")
-                else:
-                    w_dict = {
-                        "ecmwf": ad_weights.get("ecmwf_ifs025", 0.40),
-                        "aifs": ad_weights.get("ecmwf_aifs025", 0.22),
-                        "icon": ad_weights.get("icon_seamless", 0.20),
-                        "gfs": ad_weights.get("gfs_seamless", 0.18),
-                    }
-                models_active_set.add("ecmwf_aifs025")
+        has_aifs_step = aifs_active and m_aifs.get("temperature_c") is not None
+        if has_aifs_step:
+            if use_wrf:
+                physics_weights = {"wrf": 0.30, "ecmwf": 0.28, "aifs": 0.15, "icon": 0.14, "gfs": 0.13}
+                models_active_set.add("wrf_smn")
             else:
-                if use_wrf:
-                    w_dict = {
-                        "wrf": ad_weights.get("wrf_smn", 0.35),
-                        "ecmwf": ad_weights.get("ecmwf_ifs025", 0.35),
-                        "icon": ad_weights.get("icon_seamless", 0.15),
-                        "gfs": ad_weights.get("gfs_seamless", 0.15),
-                    }
-                    models_active_set.add("wrf_smn")
-                else:
-                    w_dict = {
-                        "ecmwf": ad_weights.get("ecmwf_ifs025", 0.55),
-                        "icon": ad_weights.get("icon_seamless", 0.25),
-                        "gfs": ad_weights.get("gfs_seamless", 0.20),
-                    }
-            tot_w = sum(w_dict.values())
-            weights = {k: v / tot_w for k, v in w_dict.items()} if tot_w > 0 else w_dict
-            models_active_set.update(["ecmwf_ifs025", "icon_seamless", "gfs_seamless"])
+                physics_weights = {"ecmwf": 0.40, "aifs": 0.22, "icon": 0.20, "gfs": 0.18}
+            models_active_set.add("ecmwf_aifs025")
         else:
-            if aifs_active and m_aifs.get("temperature_c") is not None:
-                if use_wrf:
-                    weights = {"wrf": 0.30, "ecmwf": 0.28, "aifs": 0.15, "icon": 0.14, "gfs": 0.13}
-                    models_active_set.add("wrf_smn")
-                else:
-                    weights = {"ecmwf": 0.40, "aifs": 0.22, "icon": 0.20, "gfs": 0.18}
-                models_active_set.add("ecmwf_aifs025")
+            if use_wrf:
+                physics_weights = {"wrf": 0.35, "ecmwf": 0.35, "icon": 0.15, "gfs": 0.15}
+                models_active_set.add("wrf_smn")
             else:
-                if use_wrf:
-                    weights = {"wrf": 0.35, "ecmwf": 0.35, "icon": 0.15, "gfs": 0.15}
-                    models_active_set.add("wrf_smn")
-                else:
-                    weights = {"ecmwf": 0.55, "icon": 0.25, "gfs": 0.20}
+                physics_weights = {"ecmwf": 0.55, "icon": 0.25, "gfs": 0.20}
 
-            models_active_set.update(["ecmwf_ifs025", "icon_seamless", "gfs_seamless"])
+        models_active_set.update(["ecmwf_ifs025", "icon_seamless", "gfs_seamless"])
+
+        # Decide temperature & wind weights (Adaptive MAE-based if active, otherwise physics prior)
+        if is_adaptive and ad_weights:
+            def _map_adaptive(ad_map: Dict[str, float]) -> Dict[str, float]:
+                if has_aifs_step and "ecmwf_aifs025" in ad_map:
+                    wd = {
+                        "ecmwf": ad_map.get("ecmwf_ifs025", 0.40),
+                        "aifs": ad_map.get("ecmwf_aifs025", 0.22),
+                        "icon": ad_map.get("icon_seamless", 0.20),
+                        "gfs": ad_map.get("gfs_seamless", 0.18),
+                    }
+                    if use_wrf:
+                        wd["wrf"] = ad_map.get("wrf_smn", 0.30)
+                else:
+                    wd = {
+                        "ecmwf": ad_map.get("ecmwf_ifs025", 0.55 if not use_wrf else 0.35),
+                        "icon": ad_map.get("icon_seamless", 0.25 if not use_wrf else 0.15),
+                        "gfs": ad_map.get("gfs_seamless", 0.20 if not use_wrf else 0.15),
+                    }
+                    if use_wrf:
+                        wd["wrf"] = ad_map.get("wrf_smn", 0.35)
+                tot = sum(wd.values())
+                return {k: v / tot for k, v in wd.items()} if tot > 0 else dict(physics_weights)
+
+            weights = _map_adaptive(ad_weights)
+            wind_weights = _map_adaptive(ad_wind_weights)
+        else:
+            weights = dict(physics_weights)
+            wind_weights = dict(physics_weights)
+
+        if step_idx == 0:
+            key_map = {"wrf": "wrf_smn", "ecmwf": "ecmwf_ifs025", "icon": "icon_seamless", "gfs": "gfs_seamless", "aifs": "ecmwf_aifs025"}
+            effective_weights_snapshot = {key_map[k]: round(v, 4) for k, v in weights.items() if k in key_map}
 
         # Gather temperatures
         temps = {
@@ -456,37 +469,37 @@ def generate_ensemble_forecast(
             "icon": m_icon.get("temperature_c"),
             "gfs": m_gfs.get("temperature_c"),
         }
-        if aifs_active and m_aifs.get("temperature_c") is not None:
+        if has_aifs_step:
             temps["aifs"] = m_aifs.get("temperature_c")
         if use_wrf and wrf_item:
             temps["wrf"] = wrf_item.get("temperature_c")
 
-        # Gather precipitations
+        # Gather precipitations (uses physics_weights so temperature MAE doesn't distort rain)
         precips = {
             "ecmwf": m_ecmwf.get("precip_mm") or 0.0,
             "icon": m_icon.get("precip_mm") or 0.0,
             "gfs": m_gfs.get("precip_mm") or 0.0,
         }
-        if aifs_active and m_aifs.get("precip_mm") is not None:
+        if has_aifs_step and m_aifs.get("precip_mm") is not None:
             precips["aifs"] = m_aifs.get("precip_mm") or 0.0
         if use_wrf and wrf_item:
             precips["wrf"] = wrf_item.get("precip_mm") or 0.0
 
-        # Gather wind speeds
+        # Gather wind speeds (uses wind_weights)
         winds = {
             "ecmwf": m_ecmwf.get("wind_speed_kmh"),
             "icon": m_icon.get("wind_speed_kmh"),
             "gfs": m_gfs.get("wind_speed_kmh"),
         }
-        if aifs_active and m_aifs.get("wind_speed_kmh") is not None:
+        if has_aifs_step and m_aifs.get("wind_speed_kmh") is not None:
             winds["aifs"] = m_aifs.get("wind_speed_kmh")
         if use_wrf and wrf_item:
             winds["wrf"] = wrf_item.get("wind_speed_kmh")
 
-        # Weighted temperature
+        # Weighted averages
         ens_temp = _weighted_mean(temps, weights)
-        ens_precip = max(0.0, _weighted_mean(precips, weights))
-        ens_wind = _weighted_mean(winds, weights)
+        ens_precip = max(0.0, _weighted_mean(precips, physics_weights))
+        ens_wind = _weighted_mean(winds, wind_weights)
 
         # Apparent temperature & humidity
         app_temps = {
@@ -542,9 +555,20 @@ def generate_ensemble_forecast(
         valid_capes = [c for c in capes if c is not None]
         ens_cape = max(valid_capes) if valid_capes else 0.0
 
-        probs = [m_ecmwf.get("precip_prob_pct"), m_icon.get("precip_prob_pct"), m_gfs.get("precip_prob_pct")]
-        valid_probs = [p for p in probs if p is not None]
-        ens_prob = max(valid_probs) if valid_probs else 0.0
+        prob_dict = {
+            "ecmwf": m_ecmwf.get("precip_prob_pct"),
+            "icon": m_icon.get("precip_prob_pct"),
+            "gfs": m_gfs.get("precip_prob_pct"),
+        }
+        if has_aifs_step and m_aifs.get("precip_prob_pct") is not None:
+            prob_dict["aifs"] = m_aifs.get("precip_prob_pct")
+        valid_probs = [p for p in prob_dict.values() if p is not None]
+        if valid_probs:
+            weighted_prob = _weighted_mean(prob_dict, {"ecmwf": 0.55, "icon": 0.25, "gfs": 0.20, "aifs": 0.20})
+            max_prob = max(valid_probs)
+            ens_prob = 0.70 * weighted_prob + 0.30 * max_prob
+        else:
+            ens_prob = 0.0
 
         # Physical coherence: cap precip probability if no rain predicted
         valid_precip_vals = [v for v in precips.values() if v is not None]
@@ -554,9 +578,42 @@ def generate_ensemble_forecast(
             wrf_nearby_val = 0.0
 
         if max_model_precip < 0.1 and wrf_nearby_val < 0.5:
+            ens_prob = min(ens_prob, 25.0)
+        elif ens_precip < 0.05 and max_model_precip < 0.25 and wrf_nearby_val < 0.5:
+            # Only 1 model has trace (0.1-0.2 mm) while ensemble is ~0.0 mm
             ens_prob = min(ens_prob, 35.0)
 
-        weather_code = m_ecmwf.get("weather_code") or m_icon.get("weather_code") or 0
+        # Weather code selection without Python 0-is-falsy bug + precipitation coherence
+        base_w_code = _first_non_null([
+            m_ecmwf.get("weather_code"),
+            m_icon.get("weather_code"),
+            m_gfs.get("weather_code"),
+        ])
+        weather_code = int(round(base_w_code)) if base_w_code is not None else 0
+
+        raw_wcodes = [
+            int(round(c))
+            for c in [m_ecmwf.get("weather_code"), m_icon.get("weather_code"), m_gfs.get("weather_code")]
+            if c is not None
+        ]
+        if any(c in (95, 96, 99) for c in raw_wcodes) and (ens_precip >= 0.2 or max_model_precip >= 0.5 or wrf_nearby_val >= 2.0):
+            ts_codes = [c for c in raw_wcodes if c in (95, 96, 99)]
+            weather_code = max(ts_codes) if weather_code >= 95 or ens_cape >= 600 else weather_code
+
+        if ens_precip >= 0.08 or (ens_prob >= 50.0 and max_model_precip >= 0.2):
+            if weather_code < 51:
+                if ens_cape >= 1000 and ens_precip >= 1.0:
+                    weather_code = 95
+                elif ens_precip < 0.5:
+                    weather_code = 51
+                elif ens_precip < 2.5:
+                    weather_code = 61
+                elif ens_precip < 7.5:
+                    weather_code = 63
+                else:
+                    weather_code = 65
+        elif step_idx >= 1 and ens_precip < 0.05 and ens_prob < 35.0 and wrf_nearby_val < 0.5 and weather_code >= 51:
+            weather_code = 3 if weather_code >= 61 else 2
 
         # Confidence Index calculation
         valid_temp_vals = [v for v in temps.values() if v is not None]
@@ -699,11 +756,11 @@ def generate_ensemble_forecast(
         blended_hourly.append(hourly_record)
 
         if step_idx < 3:
-            # 1. Ensemble ML (final output after ML adjustment)
+            # 1. Ensemble ML (genuine ML-corrected NWP forecast BEFORE METAR nowcast blending, avoiding target leakage)
             snapshots_to_save.append({
                 "target_time_utc": t_utc,
-                "predicted_temp_c": final_temp,
-                "predicted_wind_kmh": final_wind,
+                "predicted_temp_c": round(ens_temp_adj, 1),
+                "predicted_wind_kmh": round(ens_wind_adj, 1),
                 "predicted_precip_mm": round(ens_precip, 2),
                 "model_source": "ensemble_ml",
             })
@@ -776,9 +833,53 @@ def generate_ensemble_forecast(
         except Exception:
             pass
 
-    # Blend 7-day daily forecast
+    # Blend 7-day daily forecast in Argentina local timezone (CORDOBA_TZ = UTC-3)
     daily_weights = {"ecmwf_ifs025": 0.55, "icon_seamless": 0.25, "gfs_seamless": 0.20}
     blended_daily: List[Dict[str, Any]] = []
+
+    blended_by_ts = {h.get("timestamp_utc"): h for h in blended_hourly if h.get("timestamp_utc")}
+    local_daily_hours: Dict[str, List[Dict[str, Any]]] = {}
+    for om_item in om_hourly:
+        t_str = om_item.get("timestamp_utc")
+        if not t_str:
+            continue
+        try:
+            dt_loc = datetime.fromisoformat(t_str.replace("Z", "+00:00")).astimezone(CORDOBA_TZ)
+            loc_date = dt_loc.strftime("%Y-%m-%d")
+        except Exception:
+            continue
+
+        if t_str in blended_by_ts:
+            b_h = blended_by_ts[t_str]
+            local_daily_hours.setdefault(loc_date, []).append({
+                "temperature_c": b_h["temperature_c"],
+                "precip_mm": b_h.get("precip_mm", 0.0) or 0.0,
+                "precip_prob_pct": b_h.get("precip_prob_pct", 0.0) or 0.0,
+                "wind_speed_kmh": b_h.get("wind_speed_kmh", 0.0) or 0.0,
+                "wind_gust_kmh": b_h.get("wind_gust_kmh", 0.0) or 0.0,
+                "weather_code": b_h.get("weather_code", 0) or 0,
+            })
+        else:
+            models_om_d = om_item.get("models", {})
+            d_temps = {m: models_om_d.get(m, {}).get("temperature_c") for m in daily_weights}
+            d_precips = {m: (models_om_d.get(m, {}).get("precip_mm") or 0.0) for m in daily_weights}
+            d_probs = {m: models_om_d.get(m, {}).get("precip_prob_pct") for m in daily_weights}
+            d_winds = {m: models_om_d.get(m, {}).get("wind_speed_kmh") for m in daily_weights}
+            d_gusts = [models_om_d.get(m, {}).get("wind_gust_kmh") for m in daily_weights if models_om_d.get(m, {}).get("wind_gust_kmh") is not None]
+            valid_dp = [v for v in d_probs.values() if v is not None]
+            p_mm_h = max(0.0, _weighted_mean(d_precips, daily_weights))
+            p_pr_h = (0.70 * _weighted_mean(d_probs, daily_weights) + 0.30 * max(valid_dp)) if valid_dp else 0.0
+            if max(d_precips.values()) < 0.1:
+                p_pr_h = min(p_pr_h, 25.0)
+            wc_h = _first_non_null([models_om_d.get(m, {}).get("weather_code") for m in ("ecmwf_ifs025", "icon_seamless", "gfs_seamless")])
+            local_daily_hours.setdefault(loc_date, []).append({
+                "temperature_c": _weighted_mean(d_temps, daily_weights),
+                "precip_mm": p_mm_h,
+                "precip_prob_pct": p_pr_h,
+                "wind_speed_kmh": _weighted_mean(d_winds, daily_weights),
+                "wind_gust_kmh": max(d_gusts) if d_gusts else _weighted_mean(d_winds, daily_weights),
+                "weather_code": int(round(wc_h)) if wc_h is not None else 0,
+            })
 
     def _to_local_time_str(iso_val: Optional[str]) -> Optional[str]:
         if not iso_val:
@@ -809,44 +910,50 @@ def generate_ensemble_forecast(
         probs = [m_ec.get("precipitation_probability_max_pct"), m_ic.get("precipitation_probability_max_pct"), m_gf.get("precipitation_probability_max_pct")]
         valid_probs = [p for p in probs if p is not None]
 
-        w_code = m_ec.get("weather_code") or m_ic.get("weather_code") or 0
-        p_prob = max(valid_probs) if valid_probs else 0.0
+        base_d_wcode = _first_non_null([m_ec.get("weather_code"), m_ic.get("weather_code"), m_gf.get("weather_code")])
+        w_code = int(round(base_d_wcode)) if base_d_wcode is not None else 0
+        p_prob = (0.70 * _weighted_mean({"ecmwf_ifs025": m_ec.get("precipitation_probability_max_pct"), "icon_seamless": m_ic.get("precipitation_probability_max_pct"), "gfs_seamless": m_gf.get("precipitation_probability_max_pct")}, daily_weights) + 0.30 * max(valid_probs)) if valid_probs else 0.0
         p_sum = round(max(0.0, _weighted_mean(precip_sums, daily_weights)), 1)
         max_t = round(_weighted_mean(max_temps, daily_weights), 1)
         min_t = round(_weighted_mean(min_temps, daily_weights), 1)
+        w_max = round(_weighted_mean(winds_max, daily_weights), 1)
 
-        # Min/max daily coherence with hourly steps
-        if d_idx in (0, 1) and blended_hourly:
-            matching_hours = []
-            for h in blended_hourly:
-                t_str = h.get("timestamp_utc")
-                if t_str:
-                    try:
-                        dt_h = datetime.fromisoformat(t_str.replace("Z", "+00:00")).astimezone(CORDOBA_TZ)
-                        if dt_h.strftime("%Y-%m-%d") == d_date:
-                            matching_hours.append(h)
-                    except Exception:
-                        pass
-
-            if matching_hours:
-                h_temps = [h["temperature_c"] for h in matching_hours]
+        # Integrate local-timezone (UTC-3) hourly steps whenever we have solid coverage for the day
+        loc_hours = local_daily_hours.get(d_date, [])
+        if len(loc_hours) >= 12 or (d_idx in (0, 1) and loc_hours):
+            h_temps = [h["temperature_c"] for h in loc_hours if h.get("temperature_c") is not None]
+            if h_temps:
                 max_t = round(max(h_temps), 1)
                 min_t = round(min(h_temps), 1)
+            if len(loc_hours) >= 12:
+                p_sum = round(sum(h["precip_mm"] for h in loc_hours), 1)
+                p_prob = round(max(h["precip_prob_pct"] for h in loc_hours), 0)
+                h_winds = [h["wind_speed_kmh"] for h in loc_hours if h.get("wind_speed_kmh") is not None]
+                if h_winds:
+                    w_max = round(max(h_winds), 1)
 
-            if d_idx == 0:
-                curr_temp = blended_hourly[0]["temperature_c"]
-                min_t = round(min(min_t, curr_temp), 1)
-                max_t = round(max(max_t, curr_temp), 1)
-                if metar_fresh and metar_data and metar_data.get("temp_c") is not None:
-                    try:
-                        m_t = float(metar_data["temp_c"])
-                        min_t = round(min(min_t, m_t), 1)
-                        max_t = round(max(max_t, m_t), 1)
-                    except (ValueError, TypeError):
-                        pass
+        if d_idx == 0 and blended_hourly:
+            curr_temp = blended_hourly[0]["temperature_c"]
+            min_t = round(min(min_t, curr_temp), 1)
+            max_t = round(max(max_t, curr_temp), 1)
+            if metar_fresh and metar_data and metar_data.get("temp_c") is not None:
+                try:
+                    m_t = float(metar_data["temp_c"])
+                    min_t = round(min(min_t, m_t), 1)
+                    max_t = round(max(max_t, m_t), 1)
+                except (ValueError, TypeError):
+                    pass
 
         if p_prob < 15 and p_sum < 0.2 and w_code >= 51:
             w_code = 3
+        elif (p_sum >= 0.5 or p_prob >= 50) and w_code < 51 and loc_hours:
+            rain_codes = [int(h["weather_code"]) for h in loc_hours if (h.get("weather_code") or 0) >= 51]
+            if rain_codes:
+                w_code = max(rain_codes)
+            elif p_sum >= 5.0:
+                w_code = 63
+            else:
+                w_code = 61
 
         sunrise_loc = _to_local_time_str(d_item.get("sunrise"))
         sunset_loc = _to_local_time_str(d_item.get("sunset"))
@@ -857,8 +964,8 @@ def generate_ensemble_forecast(
             "temperature_max_c": max_t,
             "temperature_min_c": min_t,
             "precipitation_sum_mm": p_sum,
-            "precipitation_probability_max_pct": p_prob,
-            "wind_speed_max_kmh": round(_weighted_mean(winds_max, daily_weights), 1),
+            "precipitation_probability_max_pct": round(p_prob, 0),
+            "wind_speed_max_kmh": w_max,
             "weather_code": w_code,
             "sunrise_local": sunrise_loc,
             "sunset_local": sunset_loc,
@@ -917,10 +1024,11 @@ def generate_ensemble_forecast(
         if sky_cond is None and metar_data:
             sky_cond = parse_sky_condition(metar_data.get("raw_metar"))
 
-        raw_metar_str = (metar_data.get("raw_metar") or "").upper() if metar_data else ""
+        raw_metar_str = strip_recent_metar_weather(metar_data.get("raw_metar")) if metar_data else ""
+        cleaned_wx_codes = [strip_recent_metar_weather(str(c)) for c in (metar_data.get("wx_codes") or [])] if metar_data else []
         has_thunder = bool(
             re.search(r"\b(TS|TSRA|VCTS|\+TSRA|-TSRA|\+TS|-TS|SQ|FC|GR|GS)\b", raw_metar_str)
-            or any("TS" in str(c).upper() for c in (metar_data.get("wx_codes") or []))
+            or any("TS" in c for c in cleaned_wx_codes if c)
         ) if metar_data else False
 
         if metar_data and not raw_has_precip and not has_thunder:
@@ -949,6 +1057,16 @@ def generate_ensemble_forecast(
             temp_diff = h0["temperature_c"] - center_brightness_temp_c
             if temp_diff <= 8.0:
                 h0["weather_code"] = 2 if sky_cond == "scattered" else 1
+
+        # If not precipitating now and step 0 still carries a dry-hour model rain code, downgrade after METAR/GOES checks
+        if (
+            not is_precipitating_now
+            and h0["weather_code"] >= 51
+            and h0.get("precip_mm", 0.0) < 0.05
+            and h0.get("precip_prob_pct", 0.0) < 35.0
+            and (h0.get("wrf_nearby_precip_max_mm") or 0.0) < 0.5
+        ):
+            h0["weather_code"] = 3 if h0["weather_code"] >= 61 else 2
 
         current_app_temp = calculate_apparent_temperature(
             h0["temperature_c"],
@@ -1008,7 +1126,7 @@ def generate_ensemble_forecast(
         "overall_confidence": blended_hourly[0]["confidence"] if blended_hourly else "media",
         "ml_metadata": ml_corrector.get_metadata(),
         "adaptive_weights_active": is_adaptive,
-        "current_weights": adaptive_state.get("current_weights", {}),
+        "current_weights": effective_weights_snapshot or adaptive_state.get("current_weights", {}),
     }
 
 
@@ -1175,6 +1293,83 @@ def generate_executive_summary(
     if len(summary) > 120:
         summary = summary[:117] + "..."
     return summary
+
+
+def summarize_overnight_window(eval_items: List[Dict[str, Any]]) -> Dict[str, float]:
+    """
+    Aggregates an overnight/window hourly list using the 55/25/20 NWP ensemble weights.
+    Supports both Open-Meteo canonical keys (temperature_c) and legacy keys (temp_c).
+    """
+    min_temp: Optional[float] = None
+    min_app: Optional[float] = None
+    max_precip = 0.0
+    max_prob = 0.0
+    max_gust = 0.0
+    ens_w = {"ecmwf": 0.55, "icon": 0.25, "gfs": 0.20}
+
+    for it in eval_items:
+        models = it.get("models", {})
+        m_ifs = models.get("ecmwf_ifs025", {})
+        m_icon = models.get("icon_seamless", {})
+        m_gfs = models.get("gfs_seamless", {})
+
+        t_dict = {
+            "ecmwf": m_ifs.get("temperature_c") if m_ifs.get("temperature_c") is not None else m_ifs.get("temp_c"),
+            "icon": m_icon.get("temperature_c") if m_icon.get("temperature_c") is not None else m_icon.get("temp_c"),
+            "gfs": m_gfs.get("temperature_c") if m_gfs.get("temperature_c") is not None else m_gfs.get("temp_c"),
+        }
+        if any(v is not None for v in t_dict.values()):
+            cur_t = _weighted_mean(t_dict, ens_w)
+            min_temp = cur_t if min_temp is None else min(min_temp, cur_t)
+
+        a_dict = {
+            "ecmwf": m_ifs.get("apparent_temperature_c") if m_ifs.get("apparent_temperature_c") is not None else m_ifs.get("apparent_temp_c"),
+            "icon": m_icon.get("apparent_temperature_c") if m_icon.get("apparent_temperature_c") is not None else m_icon.get("apparent_temp_c"),
+            "gfs": m_gfs.get("apparent_temperature_c") if m_gfs.get("apparent_temperature_c") is not None else m_gfs.get("apparent_temp_c"),
+        }
+        if any(v is not None for v in a_dict.values()):
+            cur_a = _weighted_mean(a_dict, ens_w)
+            min_app = cur_a if min_app is None else min(min_app, cur_a)
+
+        p_dict = {
+            "ecmwf": m_ifs.get("precip_mm") or 0.0,
+            "icon": m_icon.get("precip_mm") or 0.0,
+            "gfs": m_gfs.get("precip_mm") or 0.0,
+        }
+        max_precip = max(max_precip, _weighted_mean(p_dict, ens_w))
+
+        pr_dict = {
+            "ecmwf": m_ifs.get("precip_prob_pct"),
+            "icon": m_icon.get("precip_prob_pct"),
+            "gfs": m_gfs.get("precip_prob_pct"),
+        }
+        valid_prs = [v for v in pr_dict.values() if v is not None]
+        if valid_prs:
+            cur_pr = 0.70 * _weighted_mean(pr_dict, ens_w) + 0.30 * max(valid_prs)
+            if max(p_dict.values()) < 0.1:
+                cur_pr = min(cur_pr, 25.0)
+            max_prob = max(max_prob, cur_pr)
+
+        gusts = [m.get("wind_gust_kmh") or 0.0 for m in [m_ifs, m_icon, m_gfs]]
+        if gusts:
+            max_gust = max(max_gust, max(gusts))
+
+    min_temp_val = round(min_temp, 1) if min_temp is not None else 15.0
+    min_app_val = round(min_app, 1) if min_app is not None else min_temp_val
+    return {
+        "min_temp_c": min_temp_val,
+        "min_apparent_c": min_app_val,
+        "max_precip_mm": round(max_precip, 1),
+        "max_prob_pct": round(max_prob, 0),
+        "max_gust_kmh": round(max_gust, 0),
+    }
+
+
+def _first_non_null(items: List[Optional[float]]) -> Optional[float]:
+    for item in items:
+        if item is not None:
+            return item
+    return None
 
 
 def _weighted_mean(values: Dict[str, Optional[float]], weights: Dict[str, float]) -> float:

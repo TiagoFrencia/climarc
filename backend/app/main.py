@@ -189,6 +189,8 @@ async def get_weather(
             metar_map,
             client=client,
             city_key=city_cfg.key,
+            lat=city_cfg.lat,
+            lon=city_cfg.lon,
         )
 
     # Sentinel stations summary and front detection
@@ -226,7 +228,7 @@ async def get_weather(
         lat=city_cfg.lat,
         lon=city_cfg.lon,
         metar_history_records=metar_history,
-        center_brightness_temp_c=center_bt if city_cfg.key == "rio_cuarto" else None,
+        center_brightness_temp_c=center_bt,
     )
 
     # Attach calibrated hail probability (%) to hourly & daily forecast items
@@ -440,6 +442,17 @@ async def get_accuracy(
     city_cfg = get_city_config(city_key=city)
     leaderboard = get_model_accuracy_leaderboard(city=city_cfg.key, icao=city_cfg.icao, days=days)
     adaptive_state = get_adaptive_weights_state(city_key=city_cfg.key, icao=city_cfg.icao, force_refresh=True)
+    wrf_info = await read_wrf_forecast(force_refresh=False)
+    wrf_avail = bool(wrf_info.get("wrf_available", False))
+
+    raw_weights = dict(adaptive_state.get("current_weights", {}))
+    if not wrf_avail and "wrf_smn" in raw_weights:
+        effective_weights = {k: v for k, v in raw_weights.items() if k != "wrf_smn"}
+        tot = sum(effective_weights.values())
+        if tot > 0:
+            effective_weights = {k: round(v / tot, 4) for k, v in effective_weights.items()}
+    else:
+        effective_weights = raw_weights
 
     top_model = next((m for m in leaderboard if m["model_source"] in ("ensemble_ml", "ensemble")), None)
     if not top_model:
@@ -463,8 +476,9 @@ async def get_accuracy(
         ),
         "leaderboard": leaderboard,
         "adaptive_weights_active": adaptive_state.get("adaptive_weights_active", False),
+        "wrf_available": wrf_avail,
         "min_samples_required": 48,
-        "current_weights": adaptive_state.get("current_weights", {}),
+        "current_weights": effective_weights,
         "progress_samples": {
             "samples_accumulated": adaptive_state.get("samples_accumulated", 0),
             "target": 48,

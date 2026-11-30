@@ -265,6 +265,9 @@ export interface ModelAccuracyLeaderboardItem {
   display_name: string;
   mae_temperature_c: number | null;
   mae_wind_kmh: number | null;
+  rain_accuracy_pct?: number | null;
+  rain_csi_pct?: number | null;
+  rain_samples_count?: number;
   samples_count: number;
 }
 
@@ -280,6 +283,7 @@ export interface AccuracyResponse {
   message?: string;
   leaderboard?: ModelAccuracyLeaderboardItem[];
   adaptive_weights_active?: boolean;
+  wrf_available?: boolean;
   min_samples_required?: number;
   current_weights?: Record<string, number>;
   progress_samples?: {

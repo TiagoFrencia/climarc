@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -448,6 +449,29 @@ def calculate_accuracy_metrics(
         }
 
 
+_RECENT_METAR_WX_RE = re.compile(
+    r"\bRE(?:\s+)?(?:TS|SH|FZ|BL|DR)?(?:RA|DZ|SN|SG|IC|PL|GR|GS|UP|TS|VA|SS|DS)+\b"
+)
+_ACTIVE_PRECIP_METAR_RE = re.compile(
+    r"\b(?:\+|-)?(?:TS|SH|FZ)?(?:RA|DZ|GR|GS|SN|SG|PL)\b"
+)
+
+
+def _metar_observed_precip(raw_metar: Optional[str]) -> Optional[bool]:
+    """
+    Infers whether active precipitation occurred at the station from raw_metar,
+    ignoring 'RE' (recent/past) weather groups and RMK remarks.
+    Returns None if raw_metar is empty.
+    """
+    if not raw_metar or not str(raw_metar).strip():
+        return None
+    cleaned = str(raw_metar).upper()
+    if " RMK " in f" {cleaned} ":
+        cleaned = re.split(r"\bRMK\b", cleaned, maxsplit=1)[0]
+    cleaned = _RECENT_METAR_WX_RE.sub(" ", cleaned)
+    return bool(_ACTIVE_PRECIP_METAR_RE.search(cleaned))
+
+
 def get_model_accuracy_leaderboard(
     city: str = "rio_cuarto",
     icao: str = "SAOC",
@@ -456,8 +480,8 @@ def get_model_accuracy_leaderboard(
     database_url: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Computes per-model MAE for temperature (°C) and wind (km/h)
-    crossed against real METAR observations over the requested days window (default 7 or 30 days).
+    Computes per-model MAE for temperature (°C) and wind (km/h), plus binary rain verification
+    (accuracy % and CSI %) crossed against real METAR observations over the requested days window.
     Returns an ordered list from lowest to highest temperature MAE.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -482,6 +506,8 @@ def get_model_accuracy_leaderboard(
                 m.temp_c AS actual_temp_c,
                 s.predicted_wind_kmh,
                 m.wind_kmh AS actual_wind_kmh,
+                s.predicted_precip_mm,
+                m.raw_metar AS actual_raw_metar,
                 s.target_time_utc
             FROM forecast_snapshots s
             JOIN metar_history m
@@ -514,6 +540,9 @@ def get_model_accuracy_leaderboard(
                 "display_name": display_name,
                 "mae_temperature_c": None,
                 "mae_wind_kmh": None,
+                "rain_accuracy_pct": None,
+                "rain_csi_pct": None,
+                "rain_samples_count": 0,
                 "samples_count": 0,
             })
             continue
@@ -529,6 +558,31 @@ def get_model_accuracy_leaderboard(
             if r["predicted_wind_kmh"] is not None and r["actual_wind_kmh"] is not None
         ]
 
+        # Binary rain verification (predicted >= 0.1 mm vs active precip in METAR)
+        rain_hits = 0
+        rain_misses = 0
+        rain_false_alarms = 0
+        rain_correct_negatives = 0
+        for r in m_rows:
+            pred_p = r["predicted_precip_mm"]
+            obs_p = _metar_observed_precip(r["actual_raw_metar"])
+            if pred_p is None or obs_p is None:
+                continue
+            pred_wet = float(pred_p) >= 0.1
+            if pred_wet and obs_p:
+                rain_hits += 1
+            elif (not pred_wet) and obs_p:
+                rain_misses += 1
+            elif pred_wet and (not obs_p):
+                rain_false_alarms += 1
+            else:
+                rain_correct_negatives += 1
+
+        rain_total = rain_hits + rain_misses + rain_false_alarms + rain_correct_negatives
+        rain_acc = round(((rain_hits + rain_correct_negatives) / rain_total) * 100.0, 1) if rain_total > 0 else None
+        csi_denom = rain_hits + rain_misses + rain_false_alarms
+        rain_csi = round((rain_hits / csi_denom) * 100.0, 1) if csi_denom > 0 else None
+
         mae_temp = round(sum(temp_errors) / len(temp_errors), 2) if temp_errors else None
         mae_wind = round(sum(wind_errors) / len(wind_errors), 2) if wind_errors else None
 
@@ -537,6 +591,9 @@ def get_model_accuracy_leaderboard(
             "display_name": display_name,
             "mae_temperature_c": mae_temp,
             "mae_wind_kmh": mae_wind,
+            "rain_accuracy_pct": rain_acc,
+            "rain_csi_pct": rain_csi,
+            "rain_samples_count": rain_total,
             "samples_count": len(m_rows),
         })
 

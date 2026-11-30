@@ -108,12 +108,16 @@ def _get_condition_label(weather_code: int) -> str:
     return WMO_DESCRIPTIONS.get(weather_code, "Parcialmente nublado")
 
 
+ROUTE_MODELS = ("ecmwf_ifs025", "icon_seamless", "gfs_seamless")
+ROUTE_WEIGHTS = {"ecmwf_ifs025": 0.55, "icon_seamless": 0.25, "gfs_seamless": 0.20}
+
+
 async def _fetch_point_weather(
     lat: float,
     lon: float,
     client: httpx.AsyncClient,
 ) -> Dict[str, Any]:
-    """Fetches point weather from Open-Meteo with 6h horizon."""
+    """Fetches multi-model point weather from Open-Meteo with 6h horizon."""
     params = {
         "latitude": lat,
         "longitude": lon,
@@ -122,6 +126,7 @@ async def _fetch_point_weather(
             "precipitation,weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m"
         ),
         "hourly": "precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,weather_code,visibility",
+        "models": ",".join(ROUTE_MODELS),
         "forecast_hours": 6,
         "timezone": "America/Argentina/Cordoba",
     }
@@ -136,6 +141,40 @@ async def _fetch_point_weather(
         return {}
 
 
+def _blend_scalar(source_dict: Dict[str, Any], field: str, default: Optional[float] = None) -> Optional[float]:
+    """Blends model-suffixed field using ROUTE_WEIGHTS, falling back to plain field if un-suffixed."""
+    total_val = 0.0
+    total_w = 0.0
+    for m, w in ROUTE_WEIGHTS.items():
+        val = source_dict.get(f"{field}_{m}")
+        if val is not None:
+            total_val += float(val) * w
+            total_w += w
+    if total_w > 0:
+        return total_val / total_w
+    plain = source_dict.get(field)
+    return float(plain) if plain is not None else default
+
+
+def _blend_series(hourly_dict: Dict[str, Any], field: str, steps: int = 3) -> List[float]:
+    """Extracts blended hourly series for the next `steps` hours across models or plain field."""
+    out: List[float] = []
+    plain_series = hourly_dict.get(field) or []
+    for idx in range(steps):
+        total_val = 0.0
+        total_w = 0.0
+        for m, w in ROUTE_WEIGHTS.items():
+            s = hourly_dict.get(f"{field}_{m}")
+            if s and idx < len(s) and s[idx] is not None:
+                total_val += float(s[idx]) * w
+                total_w += w
+        if total_w > 0:
+            out.append(total_val / total_w)
+        elif idx < len(plain_series) and plain_series[idx] is not None:
+            out.append(float(plain_series[idx]))
+    return out
+
+
 def _evaluate_segment(
     segment_id: str,
     name: str,
@@ -144,34 +183,89 @@ def _evaluate_segment(
     raw_data: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Parses Open-Meteo point response and computes road safety status for the segment.
+    Parses Open-Meteo multi-model (or fallback plain) point response and computes road safety status.
     """
     curr = raw_data.get("current", {})
     hourly = raw_data.get("hourly", {})
 
-    temp_c = curr.get("temperature_2m")
+    temp_c = _blend_scalar(curr, "temperature_2m", 21.0)
     if temp_c is None:
         temp_c = 21.0
-    app_temp_c = curr.get("apparent_temperature", temp_c)
-    wcode = curr.get("weather_code", 0)
+    app_temp_c = _blend_scalar(curr, "apparent_temperature", temp_c)
+    if app_temp_c is None:
+        app_temp_c = temp_c
+
+    wcode_raw = None
+    for m in ROUTE_MODELS:
+        val = curr.get(f"weather_code_{m}")
+        if val is not None:
+            wcode_raw = int(round(float(val)))
+            break
+    if wcode_raw is None:
+        wcode_raw = int(round(float(curr.get("weather_code", 0) or 0)))
+    wcode = wcode_raw
 
     # Rain: max of current and next 3 hours
-    curr_rain = curr.get("precipitation", 0.0) or 0.0
-    h_rains = [r for r in (hourly.get("precipitation") or [])[:3] if r is not None]
+    curr_rain = _blend_scalar(curr, "precipitation", 0.0) or 0.0
+    h_rains = _blend_series(hourly, "precipitation", steps=3)
     max_rain = max([curr_rain] + h_rains) if h_rains else curr_rain
 
-    h_probs = [p for p in (hourly.get("precipitation_probability") or [])[:3] if p is not None]
-    max_prob = max(h_probs) if h_probs else (80 if curr_rain > 0 else 0)
+    # Precip probability: blended weighted + 30% max across models, capped when dry
+    h_probs: List[float] = []
+    for idx in range(3):
+        vals = []
+        w_sum = 0.0
+        v_sum = 0.0
+        for m, w in ROUTE_WEIGHTS.items():
+            s = hourly.get(f"precipitation_probability_{m}")
+            if s and idx < len(s) and s[idx] is not None:
+                fv = float(s[idx])
+                vals.append(fv)
+                v_sum += fv * w
+                w_sum += w
+        if vals and w_sum > 0:
+            h_probs.append(0.70 * (v_sum / w_sum) + 0.30 * max(vals))
+        else:
+            ps = hourly.get("precipitation_probability") or []
+            if idx < len(ps) and ps[idx] is not None:
+                h_probs.append(float(ps[idx]))
+    max_prob = max(h_probs) if h_probs else (80.0 if curr_rain > 0 else 0.0)
+    if max_rain < 0.1:
+        max_prob = min(max_prob, 25.0)
 
-    # Wind & gusts: max of current and next 3 hours
-    w_speed = curr.get("wind_speed_10m", 15.0) or 15.0
-    curr_gust = curr.get("wind_gusts_10m", w_speed) or w_speed
-    h_gusts = [g for g in (hourly.get("wind_gusts_10m") or [])[:3] if g is not None]
+    # Wind & gusts: max of current and next 3 hours across models
+    w_speed = _blend_scalar(curr, "wind_speed_10m", 15.0) or 15.0
+    curr_gust = _blend_scalar(curr, "wind_gusts_10m", w_speed) or w_speed
+    h_gusts = []
+    for idx in range(3):
+        step_g = []
+        for m in ROUTE_MODELS:
+            s = hourly.get(f"wind_gusts_10m_{m}")
+            if s and idx < len(s) and s[idx] is not None:
+                step_g.append(float(s[idx]))
+        if step_g:
+            h_gusts.append(max(step_g))
+        else:
+            ps = hourly.get("wind_gusts_10m") or []
+            if idx < len(ps) and ps[idx] is not None:
+                h_gusts.append(float(ps[idx]))
     max_gust = max([curr_gust] + h_gusts) if h_gusts else curr_gust
-    w_dir = curr.get("wind_direction_10m", 0.0) or 0.0
+    w_dir = _blend_scalar(curr, "wind_direction_10m", 0.0) or 0.0
 
-    # Visibility (meters to km)
-    vis_list = [v for v in (hourly.get("visibility") or [])[:3] if v is not None]
+    # Visibility (meters to km) across models or plain
+    vis_list = []
+    for idx in range(3):
+        step_v = []
+        for m in ROUTE_MODELS:
+            s = hourly.get(f"visibility_{m}")
+            if s and idx < len(s) and s[idx] is not None:
+                step_v.append(float(s[idx]))
+        if step_v:
+            vis_list.append(min(step_v))
+        else:
+            ps = hourly.get("visibility") or []
+            if idx < len(ps) and ps[idx] is not None:
+                vis_list.append(float(ps[idx]))
     min_vis_m = min(vis_list) if vis_list else 10000.0
     vis_km = round(min_vis_m / 1000.0, 1)
 
